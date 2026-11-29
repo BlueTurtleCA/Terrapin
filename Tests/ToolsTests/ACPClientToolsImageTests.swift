@@ -5,12 +5,15 @@
 // ACPClientToolsImageTests.swift
 //
 
-import CoreGraphics
 import Foundation
-import ImageIO
 import Testing
-import UniformTypeIdentifiers
 import Stores
+
+#if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+#endif
 
 @testable import Tools
 
@@ -47,6 +50,7 @@ struct ACPClientToolsImageTests {
         )
     }
 
+    #if canImport(ImageIO)
     /// Renders a gradient (or noise, so encoders cannot compress it to
     /// nothing) into an actual PNG or JPEG on disk.
     private func writeImage(
@@ -109,7 +113,9 @@ struct ACPClientToolsImageTests {
         else { return nil }
         return (image.width, image.height)
     }
+    #endif
 
+    #if canImport(ImageIO)
     @Test func pngReturnsImageAttachment() async {
         let temp = Temp()
         let tools = makeTools(temp)
@@ -124,6 +130,8 @@ struct ACPClientToolsImageTests {
         #expect(result.text.contains("3000x2000") == false) // reported size is the downscaled one
     }
 
+    #endif
+    #if canImport(ImageIO)
     @Test func jpegStaysJPEG() async {
         let temp = Temp()
         let tools = makeTools(temp)
@@ -135,6 +143,8 @@ struct ACPClientToolsImageTests {
         #expect((result.image?.base64.count ?? 0) > 0)
     }
 
+    #endif
+    #if canImport(ImageIO)
     @Test func largeImageIsDownscaledToMaxEdge() async {
         let temp = Temp()
         let tools = makeTools(temp)
@@ -151,6 +161,8 @@ struct ACPClientToolsImageTests {
         #expect(width >= ImageSupport.maxEdge || height < ImageSupport.maxEdge) // scaled, not padded
     }
 
+    #endif
+    #if canImport(ImageIO)
     @Test func noisyPNGFallsBackToJPEG() async {
         let temp = Temp()
         let tools = makeTools(temp)
@@ -166,6 +178,7 @@ struct ACPClientToolsImageTests {
         }
     }
 
+    #endif
     @Test func binaryNonImageFileIsRejected() async {
         let temp = Temp()
         let tools = makeTools(temp)
@@ -194,6 +207,7 @@ struct ACPClientToolsImageTests {
         #expect(result.text.contains("too large"))
     }
 
+    #if canImport(ImageIO)
     @Test func imageReadIsRefusedWhenVisionIsDisabled() async {
         let temp = Temp()
         let tools = ACPClientTools(clientChannel: ClientChannel(), supportsVision: false)
@@ -206,6 +220,8 @@ struct ACPClientToolsImageTests {
         #expect(result.text.contains("does not support vision"))
     }
 
+    #endif
+    #if canImport(ImageIO)
     @Test func imageReadSendsImageContentToClient() async {
         let temp = Temp()
         let tools = makeTools(temp)
@@ -258,6 +274,7 @@ struct ACPClientToolsImageTests {
         #expect(base64 == result.image?.base64)
     }
 
+    #endif
     @Test func readFileDefinitionTracksVisionSupport() async {
         let disabled = ACPClientTools(clientChannel: ClientChannel(), supportsVision: false)
         let enabled = ACPClientTools(clientChannel: ClientChannel())

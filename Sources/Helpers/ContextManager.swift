@@ -168,8 +168,13 @@ public struct ContextManager {
         _ endpoint: String
     ) async -> ModelInfo {
         await resolveModelInfo(endpoint) { url in
-            let (data, _) = try await URLSession.shared.data(from: url)
-            return data
+            let response = try await NIOHTTP.send(
+                method: "GET",
+                url: url,
+                headers: ["Accept": "application/json"],
+                timeout: 10
+            )
+            return try await NIOHTTP.bodyData(of: response, maxBytes: 2_000_000)
         }
     }
 

@@ -145,16 +145,21 @@ public struct WebTools: ToolProvider {
             return "Error: Invalid URL string '\(urlString)'"
         }
         
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 15.0
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
+            let response = try await NIOHTTP.send(
+                method: "GET",
+                url: url,
+                headers: [
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ],
+                timeout: 15
+            )
+            guard (200..<300).contains(Int(response.status.code)) else {
                 return "Error: Server returned non-200 HTTP status."
             }
-            
+
+            let data = try await NIOHTTP.bodyData(of: response, maxBytes: 8_000_000)
             guard let htmlString = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
                 return "Error: Failed to decode web page data."
             }
@@ -234,22 +239,24 @@ public struct WebTools: ToolProvider {
     
     private static func searchTavily(query: String, apiKey: String) async -> String {
         guard let url = URL(string: "https://api.tavily.com/search") else { return "Error creating search URL" }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        
+
         let payload: [String: Any] = [
             "api_key": apiKey,
             "query": query,
             "max_results": 5
         ]
-        
+
         guard let httpBody = try? JSONSerialization.data(withJSONObject: payload) else { return "Error serializing request" }
-        request.httpBody = httpBody
-        
+
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let response = try await NIOHTTP.send(
+                method: "POST",
+                url: url,
+                headers: ["Content-Type": "application/json"],
+                body: httpBody,
+                timeout: 15
+            )
+            let data = try await NIOHTTP.bodyData(of: response, maxBytes: 8_000_000)
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = json["results"] as? [[String: Any]] else {
                 return "No results found."
@@ -272,11 +279,16 @@ public struct WebTools: ToolProvider {
             return "Error constructing query URL."
         }
         
-        var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
-        
         do {
-            let (data, _) = try await URLSession.shared.data(for: request)
+            let response = try await NIOHTTP.send(
+                method: "GET",
+                url: url,
+                headers: [
+                    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+                ],
+                timeout: 15
+            )
+            let data = try await NIOHTTP.bodyData(of: response, maxBytes: 8_000_000)
             guard let html = String(data: data, encoding: .utf8) else { return "Failed to read search response." }
             let text = cleanHTML(html)
             return String(text.prefix(3000)) // Cap response size

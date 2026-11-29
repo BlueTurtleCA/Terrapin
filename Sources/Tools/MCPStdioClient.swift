@@ -294,9 +294,7 @@ public actor MCPStdioClient: MCPClientHandle {
         self.process = process
         self.inputPipe = inPipe
         self.outputPipe = outPipe
-        self.transport = LineTransport(
-            fileDescriptor: outPipe.fileHandleForReading.fileDescriptor
-        )
+        self.transport = LineTransport(handle: outPipe.fileHandleForReading)
         started = true
 
         // Step 1 of the MCP handshake. The server's response carries the
@@ -577,10 +575,19 @@ public actor MCPStdioClient: MCPClientHandle {
     }
 
     /// Resolves a command to an absolute executable URL. Commands containing
-    /// a slash must point at an existing file; bare names are searched
-    /// through $PATH the way a shell would (e.g. "nc" → /usr/bin/nc).
+    /// a path separator must point at an existing file; bare names are
+    /// searched through $PATH the way a shell would (e.g. "nc" → /usr/bin/nc
+    /// on POSIX, "nc" → C:\\Tools\\nc.exe on Windows).
     static func resolveExecutable(_ command: String) -> URL? {
-        if command.contains("/") {
+        #if os(Windows)
+        let pathSeparator: Character = ";"
+        let extensions: [String] = ["", ".exe", ".cmd", ".bat"]
+        #else
+        let pathSeparator: Character = ":"
+        let extensions: [String] = [""]
+        #endif
+
+        if command.contains("/") || command.contains("\\") {
             var isDirectory: ObjCBool = false
             guard
                 FileManager.default.fileExists(atPath: command, isDirectory: &isDirectory),
@@ -589,13 +596,15 @@ public actor MCPStdioClient: MCPClientHandle {
             return URL(filePath: command)
         }
         guard let path = ProcessInfo.processInfo.environment["PATH"] else { return nil }
-        for directory in path.split(separator: ":") {
-            let candidate = URL(filePath: String(directory)).appendingPathComponent(command)
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
-               !isDirectory.boolValue
-            {
-                return candidate
+        for directory in path.split(separator: pathSeparator) {
+            for ext in extensions {
+                let candidate = URL(filePath: String(directory)).appendingPathComponent(command + ext)
+                var isDirectory: ObjCBool = false
+                if FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDirectory),
+                   !isDirectory.boolValue
+                {
+                    return candidate
+                }
             }
         }
         return nil
@@ -650,78 +659,85 @@ public actor MCPStdioClient: MCPClientHandle {
 
 // MARK: - Line Transport
 
-/// Line-buffered reader for a pipe's file descriptor with deadline-bounded
-/// reads. Data arrives on a dedicated serial dispatch queue via a
-/// DispatchSource read event; waiters block on a condition variable until a
-/// full line is buffered, EOF, or the deadline elapses.
-private final class LineTransport: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "terrapin.mcp-stdio")
-    private let handle: FileHandle
-    private let source: DispatchSourceRead
-    private let condition = NSCondition()
-    private var buffer = Data()
-    private var isEOF = false
+/// Shared state for the pipe reader worker thread. Kept separate from
+/// `LineTransport` so the worker thread can be created in `init` without
+/// capturing `self` (which escapes Swift's init-time restrictions).
+private final class LineTransportReader: @unchecked Sendable {
+    let handle: FileHandle
+    let condition = NSCondition()
+    var buffer = Data()
+    var isEOF = false
+    var cancelled = false
 
-    init(fileDescriptor: Int32) {
-        self.handle = FileHandle(fileDescriptor: fileDescriptor)
-        let source = DispatchSource.makeReadSource(fileDescriptor: fileDescriptor, queue: queue)
-        self.source = source
-        // The handler captures self, so it can only be installed once every
-        // stored property is initialized.
-        source.setEventHandler { [weak self] in
-            guard let self else { return }
-            var bytes = [UInt8](repeating: 0, count: 65_536)
-            let count = read(self.handle.fileDescriptor, &bytes, bytes.count)
-            self.condition.lock()
-            defer { self.condition.unlock() }
-            if count > 0 {
-                self.buffer.append(bytes, count: count)
-            } else if count == 0 {
-                self.isEOF = true
+    init(handle: FileHandle) {
+        self.handle = handle
+    }
+
+    func readerLoop() {
+        while !cancelled && !isEOF {
+            // `availableData` blocks until at least one byte is available;
+            // it returns an empty buffer at EOF. Available on both POSIX and
+            // Windows (where `fileDescriptor` is not).
+            let chunk = handle.availableData
+            condition.lock()
+            if chunk.isEmpty {
+                isEOF = true
+            } else {
+                buffer.append(chunk)
             }
-            // count < 0 (EAGAIN): spurious wakeup, nothing to do.
-            self.condition.broadcast()
+            condition.broadcast()
+            condition.unlock()
+            if isEOF { return }
         }
-        source.resume()
+    }
+}
+
+/// Line-buffered reader for a spawned server's output pipe with
+/// deadline-bounded reads.
+private final class LineTransport: @unchecked Sendable {
+    private let reader: LineTransportReader
+    private let readerThread: Thread
+
+    init(handle: FileHandle) {
+        let reader = LineTransportReader(handle: handle)
+        self.reader = reader
+        let thread = Thread { [reader] in reader.readerLoop() }
+        thread.name = "terrapin.mcp-stdio"
+        self.readerThread = thread
+        thread.start()
     }
 
     /// The next complete line (without its newline), or nil on EOF with an
     /// empty buffer or when the deadline elapses.
-    ///
-    /// The reader waits on `condition` directly, never inside `queue.sync`:
-    /// the DispatchSource event handler is the only code that fills the
-    /// buffer and broadcasts, and it runs on `queue`. A serial queue cannot
-    /// run that handler while a `sync` block occupies the queue, so syncing
-    /// here would deadlock every read until its deadline — or forever while
-    /// the handler sits in a blocking read(), because the deadline is never
-    /// even reached.
     func readLine(timeout: TimeInterval) -> Data? {
-        condition.lock()
-        defer { condition.unlock() }
+        reader.condition.lock()
+        defer { reader.condition.unlock() }
         let deadline = Date().addingTimeInterval(timeout)
         while true {
-            if let newline = buffer.firstIndex(of: 0x0A) {
-                let line = buffer[..<newline]
-                buffer.removeSubrange(..<buffer.index(after: newline))
+            if let newline = reader.buffer.firstIndex(of: 0x0A) {
+                let line = reader.buffer[..<newline]
+                reader.buffer.removeSubrange(..<reader.buffer.index(after: newline))
                 return Data(line)
             }
-            if isEOF {
-                let remainder = buffer
-                buffer.removeAll()
+            if reader.isEOF {
+                let remainder = reader.buffer
+                reader.buffer.removeAll()
                 return remainder.isEmpty ? nil : remainder
             }
-            if !condition.wait(until: deadline) {
+            if !reader.condition.wait(until: deadline) {
                 return nil
             }
         }
     }
 
-    /// Wakes any waiting reader and tears the read source down.
+    /// Wakes any waiting reader and tears the read down. The worker thread
+    /// may remain blocked in availableData until the process's output pipe
+    /// closes; it is cheap and is terminated with the process.
     func cancel() {
-        source.cancel()
-        condition.lock()
-        isEOF = true
-        condition.broadcast()
-        condition.unlock()
+        reader.condition.lock()
+        reader.cancelled = true
+        reader.isEOF = true
+        reader.condition.broadcast()
+        reader.condition.unlock()
     }
 }

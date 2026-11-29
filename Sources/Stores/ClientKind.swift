@@ -27,17 +27,17 @@ public enum ClientKind: Sendable, Hashable {
         fallback: ClientKind = .xcode
     ) -> ClientKind {
         let name = clientInfo?["name"] as? String ?? ""
+        let title = clientInfo?["title"] as? String ?? ""
+        let identity = (name + " " + title).lowercased()
 
         // Xcode only runs on Apple platforms, so on Windows the client can
         // never be Xcode: skip the Xcode checks and coerce the fallback to
         // generic, so the generic (non-Xcode) system prompt is used.
+        // Android Studio runs everywhere, so its check is not platform-gated.
         #if os(Windows)
         let effectiveFallback: ClientKind = .generic(name: "unknown")
         #else
         let effectiveFallback = fallback
-
-        let title = clientInfo?["title"] as? String ?? ""
-        let identity = (name + " " + title).lowercased()
         if identity.contains("xcode") {
             return .xcode
         }

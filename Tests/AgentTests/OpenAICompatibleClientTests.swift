@@ -4,20 +4,152 @@
 // Author: David Gill
 // OpenAICompatibleClientTests.swift
 //
+// The client is exercised through a stub transport (see
+// OpenAICompatibleClient.Transport) — no real socket is ever opened. The
+// stub records the exact request the client built and returns a fabricated
+// response stream, so these tests assert on the request body and the SSE
+// parsing/streaming behaviour without any network.
 
 import Foundation
+import AsyncHTTPClient
+import NIOCore
+import NIOHTTP1
 import Stores
 import Testing
 
 @testable import Agent
 
-/// The endpoint every stubbed request is sent to.
-private let endpoint = URL(string: "http://stub.local/v1/chat/completions")!
+/// A record of one request the client sent through the stub transport.
+private final class RequestRecorder: @unchecked Sendable {
+    struct Request: Sendable {
+        let method: String
+        let url: String
+        let headers: HTTPHeaders
+        let body: Data
+    }
 
-/// Builds a client wired to the stub session.
-private func makeClient(model: String = "test-model") -> OpenAICompatibleClient {
-    OpenAICompatibleClient(endpoint: endpoint, model: model, session: makeStubSession())
+    private let lock = NSLock()
+    private var _requests: [Request] = []
+
+    func append(_ request: Request) {
+        lock.withLock { _requests.append(request) }
+    }
+
+    var requests: [Request] { lock.withLock { _requests } }
 }
+
+/// Thrown by a stub stream whose `.fail` tail is reached.
+private struct StubError: Error {}
+
+/// What a response body should do after yielding its chunks.
+private enum StubTail: Sendable {
+    /// End the response normally.
+    case finish
+    /// Suspend forever (the read throws CancellationError when the task
+    /// is cancelled) — simulates a stream that stalls mid-body.
+    case suspend
+    /// Throw — simulates a connection that drops mid-body.
+    case fail
+}
+
+/// An async sequence of one or more SSE body chunks, then `tail`.
+private struct TestByteStream: AsyncSequence, Sendable {
+    typealias Element = ByteBuffer
+
+    let chunks: [Data]
+    let tail: StubTail
+
+    struct Iterator: AsyncIteratorProtocol {
+        var index = 0
+        let chunks: [Data]
+        let tail: StubTail
+
+        mutating func next() async throws -> ByteBuffer? {
+            if index < chunks.count {
+                let data = chunks[index]
+                index += 1
+                var buffer = ByteBufferAllocator().buffer(capacity: data.count)
+                buffer.writeBytes(data)
+                return buffer
+            }
+            switch tail {
+            case .finish:
+                return nil
+            case .suspend:
+                try await Task.sleep(for: .seconds(60))
+                return nil
+            case .fail:
+                throw StubError()
+            }
+        }
+    }
+
+    func makeAsyncIterator() -> Iterator {
+        Iterator(chunks: chunks, tail: tail)
+    }
+}
+
+/// How the stub transport responds to a request.
+private enum StubBehavior: Sendable {
+    /// Record the request, then return a canned response.
+    case stream(status: HTTPResponseStatus = .ok, chunks: [Data], tail: StubTail = .finish)
+    /// Record the request, then never return (the response head phase hangs).
+    case hangTransport
+}
+
+private let stubEndpoint = URL(string: "http://127.0.0.1:8080/v1/chat/completions")!
+
+/// A fully wired client pointed at a stub transport, and the requests it saw.
+private struct TestHarness {
+    let client: OpenAICompatibleClient
+    let recorder: RequestRecorder
+}
+
+/// Builds a client whose transport records the request and fabricates a
+/// response, per `behavior`.
+private func makeHarness(
+    behavior: StubBehavior,
+    model: String = "test-model"
+) -> TestHarness {
+    let recorder = RequestRecorder()
+    let client = OpenAICompatibleClient(
+        endpoint: stubEndpoint,
+        model: model,
+        transport: { request in
+            var bodyData = Data()
+            if let requestBody = request.body {
+                var iterator = requestBody.makeAsyncIterator()
+                while let part = try await iterator.next() {
+                    bodyData.append(contentsOf: part.getData(at: 0, length: part.readableBytes) ?? Data())
+                }
+            }
+            recorder.append(.init(
+                method: request.method.rawValue,
+                url: request.url,
+                headers: request.headers,
+                body: bodyData
+            ))
+            switch behavior {
+            case .hangTransport:
+                try await Task.sleep(for: .seconds(60))
+                return HTTPClientResponse()
+            case .stream(let status, let chunks, let tail):
+                return HTTPClientResponse(
+                    status: status,
+                    body: .stream(TestByteStream(chunks: chunks, tail: tail))
+                )
+            }
+        }
+    )
+    return TestHarness(client: client, recorder: recorder)
+}
+
+/// Wraps JSON chunk payloads in SSE `data:` lines, ending with [DONE].
+private func sse(_ payloads: [String]) -> String {
+    (payloads.map { "data: \($0)" } + ["data: [DONE]"]).joined(separator: "\n") + "\n"
+}
+
+private let userMessage = ChatMessage(role: "user", content: "hi")
 
 /// A minimal tool definition for request-body assertions.
 private let testTool = ToolDefinition(
@@ -28,31 +160,18 @@ private let testTool = ToolDefinition(
     )
 )
 
-/// Wraps JSON chunk payloads in SSE `data:` lines, ending with [DONE].
-private func sse(_ payloads: [String]) -> String {
-    (payloads.map { "data: \($0)" } + ["data: [DONE]"]).joined(separator: "\n")
-}
-
-/// Decodes the captured request body at `index`.
-private func decodedBody(_ index: Int) throws -> [String: Any] {
-    let data = StubURLProtocol.capturedBodies[index]
-    return try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
-}
-
-/// The one message every test sends.
-private let userMessage = ChatMessage(role: "user", content: "hi")
-
-// The stub's state is process-global, so the suite runs serially.
-@Suite(.serialized)
+// The suite uses a fresh stub transport per test, so it is safe to run in parallel.
+@Suite("OpenAICompatibleClient")
 struct OpenAICompatibleClientTests {
     // MARK: - Request Construction
 
     @Test("request is a POST with the OpenAI-compatible body")
     func requestBody() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]), url: endpoint)
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]).utf8)])
+        )
 
-        _ = try await makeClient().complete(
+        _ = try await harness.client.complete(
             messages: [userMessage],
             tools: [testTool],
             slotId: 3,
@@ -60,26 +179,27 @@ struct OpenAICompatibleClientTests {
             onThought: { _ in }
         )
 
-        let request = StubURLProtocol.capturedRequests[0]
-        #expect(request.httpMethod == "POST")
-        #expect(request.url == endpoint)
-        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+        #expect(harness.recorder.requests.count == 1)
+        let request = harness.recorder.requests[0]
+        #expect(request.method == "POST")
+        #expect(request.url == stubEndpoint.absoluteString)
+        #expect(request.headers.first(name: "content-type") == "application/json")
 
-        let body = try decodedBody(0)
-        #expect(body["model"] as? String == "test-model")
-        #expect(body["stream"] as? Bool == true)
-        #expect(body["tool_choice"] as? String == "auto")
-        #expect(body["slot_id"] as? Int == 3)
+        let body = try JSONSerialization.jsonObject(with: request.body) as? [String: Any]
+        #expect(body?["model"] as? String == "test-model")
+        #expect(body?["stream"] as? Bool == true)
+        #expect(body?["tool_choice"] as? String == "auto")
+        #expect(body?["slot_id"] as? Int == 3)
 
-        let streamOptions = body["stream_options"] as? [String: Any]
+        let streamOptions = body?["stream_options"] as? [String: Any]
         #expect(streamOptions?["include_usage"] as? Bool == true)
 
-        let messages = body["messages"] as? [[String: Any]]
+        let messages = body?["messages"] as? [[String: Any]]
         #expect(messages?.count == 1)
         #expect(messages?.first?["role"] as? String == "user")
         #expect(messages?.first?["content"] as? String == "hi")
 
-        let tools = body["tools"] as? [[String: Any]]
+        let tools = body?["tools"] as? [[String: Any]]
         #expect(tools?.first?["type"] as? String == "function")
         let function = tools?.first?["function"] as? [String: Any]
         #expect(function?["name"] as? String == "run_command")
@@ -87,10 +207,11 @@ struct OpenAICompatibleClientTests {
 
     @Test("slot_id is omitted when slotId is nil")
     func slotIdOmittedWhenNil() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]), url: endpoint)
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]).utf8)])
+        )
 
-        _ = try await makeClient().complete(
+        _ = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -98,25 +219,23 @@ struct OpenAICompatibleClientTests {
             onThought: { _ in }
         )
 
-        let body = try decodedBody(0)
-        #expect(body["slot_id"] == nil)
+        let body = try JSONSerialization.jsonObject(with: harness.recorder.requests[0].body) as? [String: Any]
+        #expect(body?["slot_id"] == nil)
     }
 
     // MARK: - SSE Parsing
 
     @Test("content deltas are accumulated and streamed in order")
     func contentDeltas() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
                 #"{"choices":[{"delta":{"content":"Hel"}}]}"#,
                 #"{"choices":[{"delta":{"content":"lo"}}]}"#,
-            ]),
-            url: endpoint
+            ]).utf8)])
         )
 
         let recorder = Recorder()
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -132,18 +251,16 @@ struct OpenAICompatibleClientTests {
 
     @Test("reasoning_content and reasoning keys both stream thoughts")
     func reasoningKeys() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
                 #"{"choices":[{"delta":{"reasoning_content":"thinking "}}]}"#,
                 #"{"choices":[{"delta":{"reasoning":"more"}}]}"#,
                 #"{"choices":[{"delta":{"content":"done"}}]}"#,
-            ]),
-            url: endpoint
+            ]).utf8)])
         )
 
         let recorder = Recorder()
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -158,14 +275,12 @@ struct OpenAICompatibleClientTests {
 
     @Test("reasoning_content wins when both keys are present")
     func reasoningContentWins() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([#"{"choices":[{"delta":{"reasoning_content":"A","reasoning":"B"}}]}"#]),
-            url: endpoint
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"reasoning_content":"A","reasoning":"B"}}]}"#]).utf8)])
         )
 
         let recorder = Recorder()
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -179,18 +294,16 @@ struct OpenAICompatibleClientTests {
 
     @Test("tool call fragments accumulate across chunks")
     func toolCallFragments() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
                 #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc","function":{"name":"run_"}}]}}]}"#,
                 #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"command","arguments":"{\"co"}}]}}]}"#,
                 #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"mmand\": \"ls\"}"}}]}}]}"#,
                 #"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_def","function":{"name":"read_file","arguments":"{\"path\": \"/tmp\"}"}}]}}]}"#,
-            ]),
-            url: endpoint
+            ]).utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -209,13 +322,11 @@ struct OpenAICompatibleClientTests {
 
     @Test("tool calls without an id get a generated one")
     func defaultToolCallId() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{}"}}]}}]}"#]),
-            url: endpoint
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"{}"}}]}}]}"#]).utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -229,16 +340,14 @@ struct OpenAICompatibleClientTests {
 
     @Test("fragments without a name are dropped")
     func namelessFragmentsDropped() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
                 #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"partial"}}]}}]}"#,
                 #"{"choices":[{"delta":{"content":"ok"}}]}"#,
-            ]),
-            url: endpoint
+            ]).utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -254,16 +363,14 @@ struct OpenAICompatibleClientTests {
 
     @Test("usage in the final chunk is returned on the response")
     func usageFromFinalChunk() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
                 #"{"choices":[{"delta":{"content":"ok"}}]}"#,
                 #"{"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8,"total_tokens":128,"prompt_tokens_details":{"cached_tokens":64}}}"#,
-            ]),
-            url: endpoint
+            ]).utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -280,16 +387,14 @@ struct OpenAICompatibleClientTests {
 
     @Test("a usage chunk without choices still decodes")
     func usageChunkWithoutChoices() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
                 #"{"choices":[{"delta":{"content":"ok"}}]}"#,
                 #"{"usage":{"prompt_tokens":10,"completion_tokens":2}}"#,
-            ]),
-            url: endpoint
+            ]).utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -304,13 +409,11 @@ struct OpenAICompatibleClientTests {
 
     @Test("streams without a usage chunk leave usage nil")
     func noUsageChunkLeavesNil() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]),
-            url: endpoint
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]).utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -323,18 +426,16 @@ struct OpenAICompatibleClientTests {
 
     @Test("non-data lines and malformed JSON are ignored")
     func ignoredLines() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(
-            """
-            : keep-alive
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data("""
+                : keep-alive
 
-            data: not json
-            data: {"choices":[{"delta":{"content":"ok"}}]}
-            """,
-            url: endpoint
+                data: not json
+                data: {"choices":[{"delta":{"content":"ok"}}]}
+                """.utf8)])
         )
 
-        let response = try await makeClient().complete(
+        let response = try await harness.client.complete(
             messages: [userMessage],
             tools: [],
             slotId: nil,
@@ -346,12 +447,13 @@ struct OpenAICompatibleClientTests {
     }
 
     @Test("an empty stream is a bad response")
-    func emptyStream() async {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE("data: [DONE]", url: endpoint)
+    func emptyStream() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data("data: [DONE]\n".utf8)])
+        )
 
         do {
-            _ = try await makeClient().complete(
+            _ = try await harness.client.complete(
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
@@ -369,12 +471,13 @@ struct OpenAICompatibleClientTests {
     // MARK: - Errors
 
     @Test("non-2xx responses throw httpStatus with the body")
-    func httpError() async {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE("server exploded", url: endpoint, statusCode: 500)
+    func httpError() async throws {
+        let harness = makeHarness(
+            behavior: .stream(status: .internalServerError, chunks: [Data("server exploded".utf8)])
+        )
 
         do {
-            _ = try await makeClient().complete(
+            _ = try await harness.client.complete(
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
@@ -384,48 +487,30 @@ struct OpenAICompatibleClientTests {
             Issue.record("expected LLMError.httpStatus")
         } catch LLMError.httpStatus(let code, let body) {
             #expect(code == 500)
-            #expect(body == "server exploded\n")
+            #expect(body == "server exploded")
         } catch {
             Issue.record("expected LLMError.httpStatus, got \(error)")
         }
     }
 
-    @Test("a non-HTTP response is a bad response")
-    func nonHTTPResponse() async {
-        StubURLProtocol.reset()
-        StubURLProtocol.behavior = .raw(
-            URLResponse(url: endpoint, mimeType: nil, expectedContentLength: 0, textEncodingName: nil)
-        )
-
-        do {
-            _ = try await makeClient().complete(
-                messages: [userMessage],
-                tools: [],
-                slotId: nil,
-                onContent: { _ in },
-                onThought: { _ in }
-            )
-            Issue.record("expected LLMError.badResponse")
-        } catch LLMError.badResponse {
-            // Expected.
-        } catch {
-            Issue.record("expected LLMError.badResponse, got \(error)")
-        }
-    }
-
     @Test("a cancelled request throws CancellationError")
-    func cancelledRequest() async {
-        StubURLProtocol.reset()
-        StubURLProtocol.behavior = .fail(URLError(.cancelled))
+    func cancelledRequest() async throws {
+        let harness = makeHarness(behavior: .hangTransport)
 
-        do {
-            _ = try await makeClient().complete(
+        let task = Task {
+            try await harness.client.complete(
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        task.cancel()
+
+        do {
+            _ = try await task.value
             Issue.record("expected CancellationError")
         } catch is CancellationError {
             // Expected.
@@ -435,22 +520,25 @@ struct OpenAICompatibleClientTests {
     }
 
     @Test("a cancelled stream throws CancellationError")
-    func cancelledStream() async {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveThenFail(
-            URLError(.cancelled),
-            url: endpoint,
-            body: sse([#"{"choices":[{"delta":{"content":"par"}}]}"#])
+    func cancelledStream() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"par"}}]}"#]).utf8)], tail: .suspend)
         )
 
-        do {
-            _ = try await makeClient().complete(
+        let task = Task {
+            try await harness.client.complete(
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        task.cancel()
+
+        do {
+            _ = try await task.value
             Issue.record("expected CancellationError")
         } catch is CancellationError {
             // Expected.
@@ -460,16 +548,13 @@ struct OpenAICompatibleClientTests {
     }
 
     @Test("a dropped stream throws streamInterrupted")
-    func droppedStream() async {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveThenFail(
-            URLError(.networkConnectionLost),
-            url: endpoint,
-            body: sse([#"{"choices":[{"delta":{"content":"par"}}]}"#])
+    func droppedStream() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"par"}}]}"#]).utf8)], tail: .fail)
         )
 
         do {
-            _ = try await makeClient().complete(
+            _ = try await harness.client.complete(
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
@@ -488,8 +573,9 @@ struct OpenAICompatibleClientTests {
 
     @Test("a message with image attachments sends content parts")
     func imageContentParts() async throws {
-        StubURLProtocol.reset()
-        StubURLProtocol.serveSSE(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]), url: endpoint)
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]).utf8)])
+        )
 
         let toolMessage = ChatMessage(
             role: "tool",
@@ -499,7 +585,7 @@ struct OpenAICompatibleClientTests {
             images: [ImageAttachment(mimeType: "image/png", base64: "aW1hZ2VkYXRh", source: "/tmp/shot.png")]
         )
 
-        _ = try await makeClient().complete(
+        _ = try await harness.client.complete(
             messages: [userMessage, toolMessage],
             tools: [],
             slotId: nil,
@@ -507,8 +593,8 @@ struct OpenAICompatibleClientTests {
             onThought: { _ in }
         )
 
-        let body = try decodedBody(0)
-        let messages = body["messages"] as? [[String: Any]]
+        let body = try JSONSerialization.jsonObject(with: harness.recorder.requests[0].body) as? [String: Any]
+        let messages = body?["messages"] as? [[String: Any]]
 
         // The plain message keeps its string content…
         #expect(messages?.first?["content"] as? String == "hi")

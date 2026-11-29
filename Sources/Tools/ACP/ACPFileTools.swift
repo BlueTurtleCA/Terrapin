@@ -98,6 +98,9 @@ extension ACPClientTools {
                 case .decodeFailed:
                     Self.sendToolCallUpdate(sessionId: sessionId, callId: callId, status: "failed", sendJSON: sendJSON)
                     return ToolResult("Error: '\(path)' looks like an image but could not be decoded.")
+                case .unsupported:
+                    Self.sendToolCallUpdate(sessionId: sessionId, callId: callId, status: "failed", sendJSON: sendJSON)
+                    return ToolResult("Error: '\(path)' is an image file, but image support is not available on this platform. Read text files instead.")
                 }
             }
             if ImageSupport.looksBinary(head) {

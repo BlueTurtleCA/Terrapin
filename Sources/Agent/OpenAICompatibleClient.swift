@@ -6,6 +6,9 @@
 //
 
 import Foundation
+import AsyncHTTPClient
+import NIOCore
+import NIOFoundationEssentialsCompat
 import Stores
 
 /// Client for any local AI server that speaks the OpenAI-compatible
@@ -13,11 +16,16 @@ import Stores
 /// Uses SSE streaming so answer and thinking tokens are delivered as they
 /// are generated, keeping long turns alive and visible.
 public struct OpenAICompatibleClient: LLMClient {
+    /// Transport seam: everything the client does over the network funnels
+    /// through this closure. Production callers use the default; tests stub it
+    /// with fabricated responses so no real connection is ever opened.
+    typealias Transport = @Sendable (HTTPClientRequest) async throws -> HTTPClientResponse
+
     private let endpoint: URL
     private let model: String
-    private let session: URLSession
     private let debugLog: Bool
     private let debugLogDirectory: URL?
+    private let transport: Transport
 
     // Global sequence so consecutive calls get consecutive, diffable filenames.
     // Shared across instances (there is one in practice) and kept off the
@@ -27,17 +35,37 @@ public struct OpenAICompatibleClient: LLMClient {
     // global-mutable-state check.
     private static nonisolated(unsafe) var debugLogCounter = 0
 
+    // A dedicated client with a read timeout matching the old URLSession idle
+    // timeout: fires only if NO bytes (including thinking tokens) arrive
+    // within the window, and leaves active thinking turns alive.
+    private static let httpClient: HTTPClient = {
+        let configuration = HTTPClient.Configuration(
+            timeout: .init(read: .seconds(300))
+        )
+        return HTTPClient(configuration: configuration)
+    }()
+
     public init(
         endpoint: URL,
         model: String = "default",
-        session: URLSession? = nil,
         debugLog: Bool = false
+    ) {
+        self.init(endpoint: endpoint, model: model, debugLog: debugLog) { request in
+            try await Self.httpClient.execute(request, timeout: .seconds(300))
+        }
+    }
+
+    init(
+        endpoint: URL,
+        model: String = "default",
+        debugLog: Bool = false,
+        transport: @escaping Transport
     ) {
         self.endpoint = endpoint
         self.model = model
-        self.session = session ?? Self.makeSession()
         self.debugLog = debugLog
         self.debugLogDirectory = debugLog ? TerrapinPaths.logsDirectory : nil
+        self.transport = transport
     }
 
     public func complete(
@@ -47,12 +75,12 @@ public struct OpenAICompatibleClient: LLMClient {
         onContent: @escaping @Sendable (String) -> Void,
         onThought: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponse {
-        var request = URLRequest(url: endpoint)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var request = HTTPClientRequest(url: endpoint.absoluteString)
+        request.method = .POST
+        request.headers.add(name: "Content-Type", value: "application/json")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        request.httpBody = try encoder.encode(
+        let encodedBody = try encoder.encode(
             ChatCompletionRequest(
                 model: model,
                 messages: messages,
@@ -60,30 +88,32 @@ public struct OpenAICompatibleClient: LLMClient {
                 slotId: slotId
             )
         )
+        var bodyBuffer = ByteBufferAllocator().buffer(capacity: encodedBody.count)
+        bodyBuffer.writeBytes(encodedBody)
+        request.body = .bytes(bodyBuffer)
 
-        if debugLog {
-            Self.writeDebugLog(request.httpBody!, to: debugLogDirectory!)
+        if debugLog, let directory = debugLogDirectory {
+            Self.writeDebugLog(encodedBody, to: directory)
         }
 
-        let (bytes, response): (URLSession.AsyncBytes, URLResponse)
+        let response: HTTPClientResponse
         do {
-            (bytes, response) = try await session.bytes(for: request)
-        } catch let urlError as URLError where urlError.code == .cancelled {
+            response = try await transport(request)
+        } catch is CancellationError {
             // Task was cancelled (session/cancel); surface it as such so the
             // agent stops quietly instead of reporting a dropped connection.
             throw CancellationError()
         }
 
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw LLMError.badResponse
-        }
-
-        guard (200...299).contains(httpResponse.statusCode) else {
+        if !(200...299).contains(Int(response.status.code)) {
             var body = ""
-            for try await line in bytes.lines {
-                body += line + "\n"
-            }
-            throw LLMError.httpStatus(httpResponse.statusCode, body: body)
+            do {
+                let buffer = try await response.body.collect(upTo: 5_000_000)
+                if let data = buffer.getData(at: 0, length: buffer.readableBytes) {
+                    body = String(decoding: data, as: UTF8.self)
+                }
+            } catch {}
+            throw LLMError.httpStatus(Int(response.status.code), body: body)
         }
 
         var content = ""
@@ -91,53 +121,85 @@ public struct OpenAICompatibleClient: LLMClient {
         var usage: LLMUsage?
         var toolCallFragments: [Int: AccumulatedToolCall] = [:]
 
+        // Split the byte stream into lines, tolerating chunks that
+        // arrive mid-line.
+        var lineBuffer = Data()
+        func processLine(_ line: String) {
+            guard let chunk = Self.parseChunk(from: line) else { return }
+
+            // Servers that support stream_options.include_usage send the
+            // token counts in the final chunk, after the last delta.
+            if let chunkUsage = chunk.usage {
+                usage = LLMUsage(
+                    promptTokens: chunkUsage.promptTokens ?? 0,
+                    completionTokens: chunkUsage.completionTokens ?? 0,
+                    cachedTokens: chunkUsage.promptTokensDetails?.cachedTokens
+                )
+            }
+
+            guard let delta = chunk.choices?.first?.delta else { return }
+
+            if let text = delta.content, !text.isEmpty {
+                content += text
+                onContent(text)
+            }
+
+            // Servers vary on the thinking key: mlx_lm/OpenAI use
+            // "reasoning_content", some use "reasoning".
+            if let thought = delta.reasoningContent ?? delta.reasoning,
+                !thought.isEmpty
+            {
+                reasoning += thought
+                onThought(thought)
+            }
+
+            for fragment in delta.toolCalls ?? [] {
+                let index = fragment.index ?? 0
+                var accumulated = toolCallFragments[index] ?? AccumulatedToolCall()
+                if let id = fragment.id { accumulated.id = id }
+                if let name = fragment.function?.name {
+                    accumulated.name += name
+                }
+                if let args = fragment.function?.arguments {
+                    accumulated.arguments += args
+                }
+                toolCallFragments[index] = accumulated
+            }
+        }
+
         do {
-            for try await line in bytes.lines {
-                guard let chunk = Self.parseChunk(from: line) else { continue }
-
-                // Servers that support stream_options.include_usage send the
-                // token counts in the final chunk, after the last delta.
-                if let chunkUsage = chunk.usage {
-                    usage = LLMUsage(
-                        promptTokens: chunkUsage.promptTokens ?? 0,
-                        completionTokens: chunkUsage.completionTokens ?? 0,
-                        cachedTokens: chunkUsage.promptTokensDetails?.cachedTokens
-                    )
-                }
-
-                guard let delta = chunk.choices?.first?.delta else { continue }
-
-                if let text = delta.content, !text.isEmpty {
-                    content += text
-                    onContent(text)
-                }
-
-                // Servers vary on the thinking key: mlx_lm/OpenAI use
-                // "reasoning_content", some use "reasoning".
-                if let thought = delta.reasoningContent ?? delta.reasoning,
-                    !thought.isEmpty
-                {
-                    reasoning += thought
-                    onThought(thought)
-                }
-
-                for fragment in delta.toolCalls ?? [] {
-                    let index = fragment.index ?? 0
-                    var accumulated = toolCallFragments[index] ?? AccumulatedToolCall()
-                    if let id = fragment.id { accumulated.id = id }
-                    if let name = fragment.function?.name {
-                        accumulated.name += name
+            for try await byteBuffer in response.body {
+                lineBuffer.append(byteBuffer.getData(at: 0, length: byteBuffer.readableBytes) ?? Data())
+                while let newline = lineBuffer.firstIndex(of: 0x0A) {
+                    var lineData = lineBuffer[lineBuffer.startIndex..<newline]
+                    if lineData.last == 0x0D {
+                        lineData = lineData.dropLast()
                     }
-                    if let args = fragment.function?.arguments {
-                        accumulated.arguments += args
-                    }
-                    toolCallFragments[index] = accumulated
+                    let line = String(decoding: lineData, as: UTF8.self)
+                    lineBuffer.removeSubrange(lineBuffer.startIndex...newline)
+                    processLine(line)
+                }
+                if Task.isCancelled {
+                    throw CancellationError()
                 }
             }
-        } catch let urlError as URLError where urlError.code == .cancelled {
+        } catch is CancellationError {
             throw CancellationError()
-        } catch is URLError {
+        } catch {
             throw LLMError.streamInterrupted
+        }
+
+        // Feed any final line that arrived without a trailing newline.
+        if !lineBuffer.isEmpty {
+            var lineData = lineBuffer
+            if lineData.last == 0x0D {
+                lineData.removeLast()
+            }
+            processLine(String(decoding: lineData, as: UTF8.self))
+        }
+
+        if Task.isCancelled {
+            throw CancellationError()
         }
 
         let toolCalls = toolCallFragments.keys.sorted().compactMap { index -> ToolCall? in
@@ -167,8 +229,8 @@ public struct OpenAICompatibleClient: LLMClient {
 
     // MARK: - SSE Parsing
 
-    /// Decodes a single SSE line into its full chunk, if any. Usage lives
-    /// outside the delta, so the caller needs the whole chunk.
+    /// Decodes a single SSE "data:" line into its full chunk, if any.
+    /// Usage lives outside the delta, so the caller needs the whole chunk.
     private static func parseChunk(from line: String) -> StreamChunk? {
         guard line.hasPrefix("data:") else { return nil }
         let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
@@ -322,15 +384,4 @@ public struct OpenAICompatibleClient: LLMClient {
         try? payload.write(to: url)
     }
 
-    // MARK: - Session
-
-    private static func makeSession() -> URLSession {
-        let config = URLSessionConfiguration.default
-        // Idle timeout: fires only if NO bytes (including thinking tokens)
-        // arrive within this window. Active thinking keeps the turn alive.
-        config.timeoutIntervalForRequest = 5 * 60.0
-        // No practical total cap: a turn may run for hours while streaming.
-        config.timeoutIntervalForResource = 24 * 60 * 60.0
-        return URLSession(configuration: config)
-    }
 }

@@ -6,6 +6,10 @@
 //
 
 import Foundation
+import AsyncHTTPClient
+import NIOCore
+import NIOFoundationEssentialsCompat
+import NIOHTTP1
 import Logger
 import Stores
 
@@ -90,7 +94,7 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// does not report it); gates the policy's vision-required tools in
     /// definitions().
     private let supportsVision: Bool?
-    private let session: URLSession
+    private let httpClient: HTTPClient
 
     private var url: URL?
     /// Mcp-Session-Id returned by the server at initialization (Streamable
@@ -141,12 +145,10 @@ public actor MCPHTTPClient: MCPClientHandle {
             self.kind = .unsupported
         }
 
-        let configuration = URLSessionConfiguration.ephemeral
-        // Long IDE operations can run for many minutes without traffic; the
-        // per-request deadlines below are idle bounds, not total bounds.
-        configuration.timeoutIntervalForRequest = max(60, toolCallTimeout)
-        configuration.timeoutIntervalForResource = max(60, toolCallTimeout)
-        self.session = URLSession(configuration: configuration)
+        // No idle read timeout here: tool calls can run for many minutes
+        // without traffic; the per-request deadlines in `request()` are the
+        // authoritative bounds.
+        self.httpClient = HTTPClient.shared
     }
 
     /// True once `start()` has opened the connection (even if the server
@@ -271,8 +273,10 @@ public actor MCPHTTPClient: MCPClientHandle {
             // DELETE explicitly terminates the session on the server (best
             // effort; some servers answer 405).
             var request = makeRequest(url: url, method: "DELETE")
-            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-            _ = try? await session.data(for: request)
+            request.headers.add(name: "Accept", value: "application/json, text/event-stream")
+            if let response = try? await httpClient.execute(request, timeout: .seconds(10)) {
+                _ = try? await response.body.collect(upTo: 1_000_000)
+            }
         }
         ssePump?.cancel()
         ssePump = nil
@@ -573,25 +577,26 @@ public actor MCPHTTPClient: MCPClientHandle {
     private func postStreamable(_ body: Data, timeout: TimeInterval) async {
         guard let url else { return }
 
-        var httpRequest = makeRequest(url: url, method: "POST")
-        httpRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        httpRequest.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        httpRequest.httpBody = body
+        var request = makeRequest(url: url, method: "POST")
+        request.headers.add(name: "Content-Type", value: "application/json")
+        request.headers.add(name: "Accept", value: "application/json, text/event-stream")
+        var buffer = ByteBufferAllocator().buffer(capacity: body.count)
+        buffer.writeBytes(body)
+        request.body = .bytes(buffer)
 
         do {
-            let (bytes, response) = try await session.bytes(for: httpRequest)
+            let response = try await httpClient.execute(request, timeout: .seconds(Int64(timeout)))
             captureSessionID(from: response)
-            guard let http = response as? HTTPURLResponse else { return }
-            let contentType = (http.value(forHTTPHeaderField: "content-type") ?? "").lowercased()
+            let status = Int(response.status.code)
+            let contentType = (response.headers.first(name: "content-type") ?? "").lowercased()
 
-            if http.statusCode == 200, contentType.contains("text/event-stream") {
-                await readSSEEvents(bytes, deadline: Date().addingTimeInterval(timeout))
+            if status == 200, contentType.contains("text/event-stream") {
+                await readSSEEvents(response.body, deadline: Date().addingTimeInterval(timeout))
             } else {
-                var data = Data()
-                for try await byte in bytes {
-                    data.append(byte)
+                var buffer = try await response.body.collect(upTo: 20_000_000)
+                if let data = buffer.getData(at: 0, length: buffer.readableBytes) {
+                    await dispatchResponseBody(data, status: status)
                 }
-                await dispatchResponseBody(data, status: http.statusCode)
             }
         } catch {
             logger.debug("MCP '\(descriptor.name)': request failed: \(error)")
@@ -615,10 +620,9 @@ public actor MCPHTTPClient: MCPClientHandle {
 
     /// Captures the Mcp-Session-Id the server assigns at initialization;
     /// every subsequent request must replay it.
-    private func captureSessionID(from response: URLResponse) {
+    private func captureSessionID(from response: HTTPClientResponse) {
         guard
-            let http = response as? HTTPURLResponse,
-            let value = http.value(forHTTPHeaderField: "Mcp-Session-Id"),
+            let value = response.headers.first(name: "Mcp-Session-Id"),
             !value.isEmpty
         else { return }
         serverSessionID = value
@@ -632,19 +636,21 @@ public actor MCPHTTPClient: MCPClientHandle {
     private func openSSEStream() async {
         guard let url else { return }
         var request = makeRequest(url: url, method: "GET")
-        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.headers.add(name: "Accept", value: "text/event-stream")
 
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  (http.value(forHTTPHeaderField: "content-type") ?? "").contains("text/event-stream")
-            else {
+            let response = try await httpClient.execute(
+                request,
+                timeout: .seconds(Int64(handshakeTimeout))
+            )
+            let status = Int(response.status.code)
+            let contentType = response.headers.first(name: "content-type") ?? ""
+            guard (200..<300).contains(status), contentType.contains("text/event-stream") else {
                 logger.debug("MCP '\(descriptor.name)': SSE stream open refused")
                 return
             }
             ssePump = Task { [weak self] in
-                await self?.readSSEEvents(bytes, deadline: nil)
+                await self?.readSSEEvents(response.body, deadline: nil)
             }
         } catch {
             logger.debug("MCP '\(descriptor.name)': SSE stream open failed: \(error)")
@@ -656,15 +662,17 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// response arrives on the event stream.
     private func postToSSEEndpoint(_ body: Data, _ endpoint: URL) async {
         var request = makeRequest(url: endpoint, method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = body
+        request.headers.add(name: "Content-Type", value: "application/json")
+        var buffer = ByteBufferAllocator().buffer(capacity: body.count)
+        buffer.writeBytes(body)
+        request.body = .bytes(buffer)
 
         do {
-            let (_, response) = try await session.data(for: request)
-            if let http = response as? HTTPURLResponse,
-               !(200..<300).contains(http.statusCode)
-            {
-                logger.debug("MCP '\(descriptor.name)': POST to the SSE endpoint returned \(http.statusCode)")
+            let response = try await httpClient.execute(request, timeout: .seconds(10))
+            _ = try? await response.body.collect(upTo: 5_000_000)
+            let status = Int(response.status.code)
+            if !(200..<300).contains(status) {
+                logger.debug("MCP '\(descriptor.name)': POST to the SSE endpoint returned \(status)")
             }
         } catch {
             logger.debug("MCP '\(descriptor.name)': POST to the SSE endpoint failed: \(error)")
@@ -699,16 +707,17 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// deadline is given (a Streamable HTTP POST response), the read stops
     /// at the deadline instead of waiting for the server to close the
     /// stream.
-    private func readSSEEvents(_ bytes: URLSession.AsyncBytes, deadline: Date?) async {
-        // Lines are split manually from raw chunks: AsyncBytes.lines drops
-        // blank lines, and the blank line is what delimits SSE events.
+    private func readSSEEvents(_ bytes: HTTPClientResponse.Body, deadline: Date?) async {
+        // Lines are split manually from raw chunks: the AsyncSequence yields
+        // arbitrary chunk sizes, and the blank line is what delimits SSE events.
         var eventName = ""
         var dataLines: [String] = []
         var buffer = Data()
 
         do {
             for try await chunk in bytes {
-                buffer.append(chunk)
+                guard let chunkData = chunk.getData(at: 0, length: chunk.readableBytes) else { continue }
+                buffer.append(chunkData)
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     var lineData = buffer.prefix(upTo: newline)
                     buffer.removeSubrange(buffer.startIndex...newline)
@@ -785,14 +794,14 @@ public actor MCPHTTPClient: MCPClientHandle {
 
     /// A request to the server carrying the declared auth headers plus the
     /// negotiated Mcp-Session-Id (Streamable HTTP).
-    private func makeRequest(url: URL, method: String) -> URLRequest {
-        var request = URLRequest(url: url)
-        request.httpMethod = method
+    private func makeRequest(url: URL, method: String) -> HTTPClientRequest {
+        var request = HTTPClientRequest(url: url.absoluteString)
+        request.method = HTTPMethod(rawValue: method.uppercased())
         for (key, value) in descriptor.headers {
-            request.setValue(value, forHTTPHeaderField: key)
+            request.headers.add(name: key, value: value)
         }
         if let serverSessionID {
-            request.setValue(serverSessionID, forHTTPHeaderField: "Mcp-Session-Id")
+            request.headers.add(name: "Mcp-Session-Id", value: serverSessionID)
         }
         return request
     }

@@ -6,10 +6,13 @@
 //
 
 import Foundation
-import ImageIO
-import CoreGraphics
-import UniformTypeIdentifiers
 import Stores
+
+#if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
+#endif
 
 /// Reads image files for the model: classifies the file type from its
 /// leading bytes (no extension guessing), downsamples it, and re-encodes it
@@ -32,6 +35,8 @@ public enum ImageSupport {
         case notAnImage
         case fileTooLarge(bytes: Int)
         case decodeFailed
+        /// Image decoding is unavailable on this platform.
+        case unsupported
     }
 
     /// Classifies the leading bytes of `data` as an image and returns its
@@ -69,6 +74,7 @@ public enum ImageSupport {
         head.prefix(8192).contains(0)
     }
 
+    #if canImport(ImageIO) && canImport(CoreGraphics) && canImport(UniformTypeIdentifiers)
     /// Reads and preprocesses the image file at `path`: decodes it with
     /// ImageIO, downsamples so the longest edge is at most `maxEdge`, and
     /// re-encodes it (PNG for PNG/GIF sources to keep transparency, JPEG
@@ -156,4 +162,13 @@ public enum ImageSupport {
         guard CGImageDestinationFinalize(destination) else { return nil }
         return output as Data
     }
+    #else
+    /// Image decoding is unavailable on this platform. The capability check
+    /// in read_file still runs first, so an explicit model-vision refusal or
+    /// the binary-file error takes precedence; this is the honest answer
+    /// for any image the platform could not be decoded on.
+    public static func load(atPath path: String) -> Outcome {
+        .unsupported
+    }
+    #endif
 }

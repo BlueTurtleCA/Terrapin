@@ -223,13 +223,47 @@ public actor SessionStore {
     }
 
     /// File for a session. Session IDs are normally UUIDs, but clients may
-    /// send arbitrary strings (e.g. "debug1"), so keep the file inside the
-    /// sessions directory no matter what arrives.
+    /// send arbitrary strings (e.g. "debug1" or "../escape"), so keep the
+    /// file inside the sessions directory no matter what arrives.
     private func fileURL(for sessionId: String) -> URL {
-        let safeName = sessionId
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: ".", with: "_")
-        return sessionsDirectory.appendingPathComponent("\(safeName).json")
+        return sessionsDirectory.appendingPathComponent("\(sanitizeSessionId(sessionId)).json")
+    }
+
+    /// Maps a session id to a safe file name: only alphanumerics, '_', '-'
+    /// survive, with anything else collapsed to '_'. Over-long ids are
+    /// truncated with a stable hash of the full id so distinct ids don't
+    /// collide. Windows reserved names (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
+    /// are prefixed with '_' so the file can be created at all.
+    private func sanitizeSessionId(_ sessionId: String) -> String {
+        var safe = ""
+        safe.reserveCapacity(64)
+        for c in sessionId {
+            if c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == "-") {
+                safe.append(c)
+            } else {
+                safe.append("_")
+            }
+        }
+        if safe.isEmpty { safe = "unnamed" }
+        if safe.count > 64 {
+            // Long ids get truncated with a stable hash of the full id to
+            // avoid collisions.
+            var hash: UInt64 = 0xcbf29ce484222325
+            for byte in sessionId.utf8 {
+                hash ^= UInt64(byte)
+                hash = hash &* 0x100000001b3
+            }
+            safe = String(safe.prefix(56)) + "-" + String(hash, radix: 16)
+        }
+        let windowsReserved: Set<String> = [
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ]
+        guard !windowsReserved.contains(safe.uppercased()) else {
+            return "_" + safe
+        }
+        return safe
     }
 
     /// Writes the session's current state to disk so a restarted process can
