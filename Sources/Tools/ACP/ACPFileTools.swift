@@ -59,6 +59,16 @@ extension ACPClientTools {
                     let format = attachment.mimeType
                         .replacingOccurrences(of: "image/", with: "")
                         .uppercased()
+                    // Dimensions are known when the platform decoded the image;
+                    // pass-through platforms report the file as-is.
+                    let dimensions: String?
+                    if let width, let height {
+                        dimensions = "\(width)x\(height)"
+                    } else {
+                        dimensions = nil
+                    }
+                    let details = [format, dimensions, "\(sizeKB) KB"].compactMap { $0 }.joined(separator: ", ")
+                    let caption = "Image of '\(path)' (\(details))."
                     // ACP tool-call content can carry standard content blocks,
                     // including images. Without the image block the client
                     // only ever sees "Reading foo.png" and the picture never
@@ -72,7 +82,7 @@ extension ACPClientTools {
                                 "type": "content",
                                 "content": [
                                     "type": "text",
-                                    "text": "Image of '\(path)' (\(format), \(width)x\(height), \(sizeKB) KB)."
+                                    "text": caption
                                 ]
                             ],
                             [
@@ -87,7 +97,7 @@ extension ACPClientTools {
                         sendJSON: sendJSON
                     )
                     return ToolResult(
-                        text: "Image of '\(path)' (\(format), \(width)x\(height), \(sizeKB) KB). The image is attached to this result.",
+                        text: "\(caption) The image is attached to this result.",
                         image: attachment
                     )
                 case .notAnImage:
@@ -98,9 +108,6 @@ extension ACPClientTools {
                 case .decodeFailed:
                     Self.sendToolCallUpdate(sessionId: sessionId, callId: callId, status: "failed", sendJSON: sendJSON)
                     return ToolResult("Error: '\(path)' looks like an image but could not be decoded.")
-                case .unsupported:
-                    Self.sendToolCallUpdate(sessionId: sessionId, callId: callId, status: "failed", sendJSON: sendJSON)
-                    return ToolResult("Error: '\(path)' is an image file, but image support is not available on this platform. Read text files instead.")
                 }
             }
             if ImageSupport.looksBinary(head) {

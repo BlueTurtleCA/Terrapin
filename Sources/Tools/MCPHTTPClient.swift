@@ -593,7 +593,7 @@ public actor MCPHTTPClient: MCPClientHandle {
             if status == 200, contentType.contains("text/event-stream") {
                 await readSSEEvents(response.body, deadline: Date().addingTimeInterval(timeout))
             } else {
-                var buffer = try await response.body.collect(upTo: 20_000_000)
+                let buffer = try await response.body.collect(upTo: 20_000_000)
                 if let data = buffer.getData(at: 0, length: buffer.readableBytes) {
                     await dispatchResponseBody(data, status: status)
                 }

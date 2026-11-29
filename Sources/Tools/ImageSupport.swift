@@ -15,28 +15,32 @@ import UniformTypeIdentifiers
 #endif
 
 /// Reads image files for the model: classifies the file type from its
-/// leading bytes (no extension guessing), downsamples it, and re-encodes it
-/// so the base64 payload stays small enough for a local vision model's
-/// context window.
+/// leading bytes (no extension guessing). On platforms with image decoding
+/// (ImageIO), the image is downsampled and re-encoded so the base64 payload
+/// stays small enough for a local vision model's context window; on other
+/// platforms the file is passed through as-is.
 public enum ImageSupport {
-    /// Longest edge the model will see. Vision tokenizers tile the image, so
-    /// capping it keeps a typical image to roughly a thousand or two tokens.
+    /// Longest edge the model will see (platforms with image decoding only).
+    /// Vision tokenizers tile the image, so capping it keeps a typical image
+    /// to roughly a thousand or two tokens.
     public static let maxEdge = 1568
 
     /// Files larger than this are rejected instead of decoded.
     public static let maxFileBytes = 25 * 1024 * 1024
 
     /// Encoded payloads larger than this are re-encoded (lower JPEG quality,
-    /// or JPEG instead of PNG) until they fit.
+    /// or JPEG instead of PNG) until they fit (platforms with image decoding
+    /// only).
     public static let maxEncodedBytes = 1_000_000
 
     public enum Outcome: Sendable {
-        case loaded(attachment: ImageAttachment, width: Int, height: Int)
+        /// `width` and `height` are the decoded dimensions when known; nil
+        /// when the platform could not decode the image (images are passed
+        /// through unchanged on those platforms).
+        case loaded(attachment: ImageAttachment, width: Int?, height: Int?)
         case notAnImage
         case fileTooLarge(bytes: Int)
         case decodeFailed
-        /// Image decoding is unavailable on this platform.
-        case unsupported
     }
 
     /// Classifies the leading bytes of `data` as an image and returns its
@@ -163,12 +167,30 @@ public enum ImageSupport {
         return output as Data
     }
     #else
-    /// Image decoding is unavailable on this platform. The capability check
-    /// in read_file still runs first, so an explicit model-vision refusal or
-    /// the binary-file error takes precedence; this is the honest answer
-    /// for any image the platform could not be decoded on.
+    /// Platforms without image decoding pass the file through unchanged.
     public static func load(atPath path: String) -> Outcome {
-        .unsupported
+        loadUnscaled(atPath: path)
     }
     #endif
+
+    /// Reads an image without decoding or re-encoding: the bytes reach the
+    /// model unchanged, sniffed from the leading bytes and capped at
+    /// `maxFileBytes`. Used on platforms without image decoding; kept
+    /// internal so the same logic is exercised by tests on every platform.
+    static func loadUnscaled(atPath path: String) -> Outcome {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+            return .decodeFailed
+        }
+        guard let mimeType = mimeType(of: data) else { return .notAnImage }
+        guard data.count <= maxFileBytes else { return .fileTooLarge(bytes: data.count) }
+        return .loaded(
+            attachment: ImageAttachment(
+                mimeType: mimeType,
+                base64: data.base64EncodedString(),
+                source: path
+            ),
+            width: nil,
+            height: nil
+        )
+    }
 }

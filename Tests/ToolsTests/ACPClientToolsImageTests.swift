@@ -207,6 +207,55 @@ struct ACPClientToolsImageTests {
         #expect(result.text.contains("too large"))
     }
 
+    // The passthrough path (platforms without image decoding) is exercised
+    // through the internal hook on every platform.
+    @Test func unscaledLoadPassesBytesThroughUndecoded() {
+        let temp = Temp()
+        // The passthrough path never decodes, so the payload is not a real image.
+        var data = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        data.append(Data(repeating: 0x01, count: 256))
+        let path = temp.write("sample.png", data)
+
+        let outcome = ImageSupport.loadUnscaled(atPath: path)
+
+        guard case .loaded(let attachment, let width, let height) = outcome else {
+            Issue.record("expected .loaded")
+            return
+        }
+        #expect(attachment.mimeType == "image/png")
+        #expect(width == nil)
+        #expect(height == nil)
+        #expect(attachment.source == path)
+        #expect(Data(base64Encoded: attachment.base64) == data)
+    }
+
+    @Test func unscaledLoadRejectsNonImage() {
+        let temp = Temp()
+        let path = temp.write("notes.txt", Data("just some text\n".utf8))
+
+        let outcome = ImageSupport.loadUnscaled(atPath: path)
+
+        guard case .notAnImage = outcome else {
+            Issue.record("expected .notAnImage")
+            return
+        }
+    }
+
+    @Test func unscaledLoadEnforcesSizeCap() {
+        let temp = Temp()
+        var data = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        data.append(Data(count: ImageSupport.maxFileBytes + 1024))
+        let path = temp.write("huge.png", data)
+
+        let outcome = ImageSupport.loadUnscaled(atPath: path)
+
+        guard case .fileTooLarge(let bytes) = outcome else {
+            Issue.record("expected .fileTooLarge")
+            return
+        }
+        #expect(bytes == data.count)
+    }
+
     #if canImport(ImageIO)
     @Test func imageReadIsRefusedWhenVisionIsDisabled() async {
         let temp = Temp()
