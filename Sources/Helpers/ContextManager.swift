@@ -168,13 +168,13 @@ public struct ContextManager {
         _ endpoint: String
     ) async -> ModelInfo {
         await resolveModelInfo(endpoint) { url in
-            let response = try await NIOHTTP.send(
+            let response = try await HTTP.send(
                 method: "GET",
                 url: url,
                 headers: ["Accept": "application/json"],
                 timeout: 10
             )
-            return try await NIOHTTP.bodyData(of: response, maxBytes: 2_000_000)
+            return try await HTTP.bodyData(of: response, maxBytes: 2_000_000)
         }
     }
 

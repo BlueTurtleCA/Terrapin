@@ -11,9 +11,7 @@
 // parsing/streaming behaviour without any network.
 
 import Foundation
-import AsyncHTTPClient
-import NIOCore
-import NIOHTTP1
+import Helpers
 import Stores
 import Testing
 
@@ -24,7 +22,7 @@ private final class RequestRecorder: @unchecked Sendable {
     struct Request: Sendable {
         let method: String
         let url: String
-        let headers: HTTPHeaders
+        let headers: [String: String]
         let body: Data
     }
 
@@ -38,61 +36,10 @@ private final class RequestRecorder: @unchecked Sendable {
     var requests: [Request] { lock.withLock { _requests } }
 }
 
-/// Thrown by a stub stream whose `.fail` tail is reached.
-private struct StubError: Error {}
-
-/// What a response body should do after yielding its chunks.
-private enum StubTail: Sendable {
-    /// End the response normally.
-    case finish
-    /// Suspend forever (the read throws CancellationError when the task
-    /// is cancelled) — simulates a stream that stalls mid-body.
-    case suspend
-    /// Throw — simulates a connection that drops mid-body.
-    case fail
-}
-
-/// An async sequence of one or more SSE body chunks, then `tail`.
-private struct TestByteStream: AsyncSequence, Sendable {
-    typealias Element = ByteBuffer
-
-    let chunks: [Data]
-    let tail: StubTail
-
-    struct Iterator: AsyncIteratorProtocol {
-        var index = 0
-        let chunks: [Data]
-        let tail: StubTail
-
-        mutating func next() async throws -> ByteBuffer? {
-            if index < chunks.count {
-                let data = chunks[index]
-                index += 1
-                var buffer = ByteBufferAllocator().buffer(capacity: data.count)
-                buffer.writeBytes(data)
-                return buffer
-            }
-            switch tail {
-            case .finish:
-                return nil
-            case .suspend:
-                try await Task.sleep(for: .seconds(60))
-                return nil
-            case .fail:
-                throw StubError()
-            }
-        }
-    }
-
-    func makeAsyncIterator() -> Iterator {
-        Iterator(chunks: chunks, tail: tail)
-    }
-}
-
 /// How the stub transport responds to a request.
 private enum StubBehavior: Sendable {
     /// Record the request, then return a canned response.
-    case stream(status: HTTPResponseStatus = .ok, chunks: [Data], tail: StubTail = .finish)
+    case stream(status: Int = 200, chunks: [Data], tail: HTTPBody.Tail = .finish)
     /// Record the request, then never return (the response head phase hangs).
     case hangTransport
 }
@@ -116,28 +63,18 @@ private func makeHarness(
         endpoint: stubEndpoint,
         model: model,
         transport: { request in
-            var bodyData = Data()
-            if let requestBody = request.body {
-                var iterator = requestBody.makeAsyncIterator()
-                while let part = try await iterator.next() {
-                    bodyData.append(contentsOf: part.getData(at: 0, length: part.readableBytes) ?? Data())
-                }
-            }
             recorder.append(.init(
-                method: request.method.rawValue,
-                url: request.url,
-                headers: request.headers,
-                body: bodyData
+                method: request.httpMethod ?? "",
+                url: request.url?.absoluteString ?? "",
+                headers: (request.allHTTPHeaderFields ?? [:]).reduce(into: [:]) { $0[$1.key.lowercased()] = $1.value },
+                body: request.httpBody ?? Data()
             ))
             switch behavior {
             case .hangTransport:
                 try await Task.sleep(for: .seconds(60))
-                return HTTPClientResponse()
+                return HTTPResponse(status: 200, headers: [:], body: HTTPBody(chunks: []))
             case .stream(let status, let chunks, let tail):
-                return HTTPClientResponse(
-                    status: status,
-                    body: .stream(TestByteStream(chunks: chunks, tail: tail))
-                )
+                return HTTPResponse(status: status, headers: [:], body: HTTPBody(chunks: chunks, tail: tail))
             }
         }
     )
@@ -183,7 +120,7 @@ struct OpenAICompatibleClientTests {
         let request = harness.recorder.requests[0]
         #expect(request.method == "POST")
         #expect(request.url == stubEndpoint.absoluteString)
-        #expect(request.headers.first(name: "content-type") == "application/json")
+        #expect(request.headers["content-type"] == "application/json")
 
         let body = try JSONSerialization.jsonObject(with: request.body) as? [String: Any]
         #expect(body?["model"] as? String == "test-model")
@@ -473,7 +410,7 @@ struct OpenAICompatibleClientTests {
     @Test("non-2xx responses throw httpStatus with the body")
     func httpError() async throws {
         let harness = makeHarness(
-            behavior: .stream(status: .internalServerError, chunks: [Data("server exploded".utf8)])
+            behavior: .stream(status: 500, chunks: [Data("server exploded".utf8)])
         )
 
         do {

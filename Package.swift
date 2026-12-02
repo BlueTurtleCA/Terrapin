@@ -14,16 +14,7 @@ let package = Package(
             targets: ["CLI"]
         )
     ],
-    dependencies: [
-        .package(
-            url: "https://github.com/swift-server/async-http-client.git",
-            from: "1.37.0"
-        ),
-        .package(
-            url: "https://github.com/apple/swift-nio.git",
-            from: "2.100.0"
-        )
-    ],
+    dependencies: [],
     targets: [
         .target(
             name: "Logger"
@@ -38,11 +29,7 @@ let package = Package(
         .target(
             name: "Helpers",
             dependencies: [
-                "Stores",
-                .product(name: "AsyncHTTPClient", package: "async-http-client"),
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOFoundationEssentialsCompat", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio")
+                "Stores"
             ]
         ),
         .target(
@@ -50,10 +37,7 @@ let package = Package(
             dependencies: [
                 "Logger",
                 "Stores",
-                "Helpers",
-                .product(name: "AsyncHTTPClient", package: "async-http-client"),
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOFoundationEssentialsCompat", package: "swift-nio")
+                "Helpers"
             ]
         ),
         .target(
@@ -62,10 +46,7 @@ let package = Package(
                 "Logger",
                 "Stores",
                 "Helpers",
-                "Tools",
-                .product(name: "AsyncHTTPClient", package: "async-http-client"),
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOFoundationEssentialsCompat", package: "swift-nio")
+                "Tools"
             ]
         ),
         .executableTarget(
@@ -84,28 +65,20 @@ let package = Package(
         .testTarget(
             name: "HelpersTests",
             dependencies: [
-                "Helpers",
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio"),
-                .product(name: "AsyncHTTPClient", package: "async-http-client")
+                "Helpers"
             ]
         ),
         .testTarget(
             name: "ToolsTests",
             dependencies: [
-                "Tools",
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio"),
-                .product(name: "AsyncHTTPClient", package: "async-http-client")
+                "Tools"
             ]
         ),
         .testTarget(
             name: "AgentTests",
             dependencies: [
                 "Agent",
-                .product(name: "NIOCore", package: "swift-nio"),
-                .product(name: "NIOHTTP1", package: "swift-nio"),
-                .product(name: "AsyncHTTPClient", package: "async-http-client")
+                "Helpers"
             ]
         )
     ]

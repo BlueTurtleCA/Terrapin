@@ -16,7 +16,7 @@ import Network
 /// On Apple platforms (with the Network framework) detection is interface-level
 /// via NWPathMonitor: a satisfied path is treated as online. Everywhere else —
 /// Windows, Linux — NWPathMonitor is unavailable, so connectivity is instead
-/// detected by a periodic HTTP reachability probe (via NIOHTTP) against a small
+/// detected by a periodic HTTP reachability probe (via the HTTP helper) against a small
 /// endpoint, with a short timeout.
 ///
 /// On the probe backend, polling happens on a low-frequency cadence: every five
@@ -43,7 +43,7 @@ public actor NetworkMonitor {
     /// all prove the path works; only a failed request proves it does not.
     private static let defaultProbe: @Sendable () async -> Bool = {
         do {
-            _ = try await NIOHTTP.send(method: "HEAD", url: probeURL, timeout: probeTimeout)
+            _ = try await HTTP.send(method: "HEAD", url: probeURL, timeout: probeTimeout)
             return true
         } catch {
             return false

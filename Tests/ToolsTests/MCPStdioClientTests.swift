@@ -15,6 +15,16 @@ private struct NoOpLogger: Loggable {
     func debug(_ message: String) {}
 }
 
+/// The live tests below spawn POSIX shell fake servers; those utilities
+/// do not exist on Windows.
+private func requiresShell() -> Bool {
+    #if os(Windows)
+    return false
+    #else
+    return FileManager.default.isExecutableFile(atPath: "/bin/sh")
+    #endif
+}
+
 /// Records the `sessionUpdate`/`status` pairs arriving via sendJSON.
 private final class UpdateRecorder: @unchecked Sendable {
     private let lock = NSLock()
@@ -130,6 +140,7 @@ struct MCPStdioClientTests {
 
     @Test("a server that never answers yields no tools instead of hanging")
     func silentServerYieldsNoTools() async throws {
+        guard requiresShell() else { return }
         // `cat` just echoes every request line back; the client skips or
         // answers those echoes, so the deadline-bounded reads must give up
         // instead of blocking forever.
@@ -150,6 +161,7 @@ struct MCPStdioClientTests {
 
     @Test("a server that answers late still completes the handshake")
     func lateAnswerCompletesHandshake() async throws {
+        guard requiresShell() else { return }
         // The fake server sleeps before answering, so each response lands
         // while readLine is already blocked on its condition. With the old
         // queue.sync-based read, the DispatchSource handler was queued
@@ -193,6 +205,7 @@ struct MCPStdioClientTests {
 
     @Test("a failed handshake makes fetchTools fail fast")
     func failedHandshakeMakesFetchToolsFailFast() async throws {
+        guard requiresShell() else { return }
         // Swallows stdin and never writes, so the initialize handshake
         // times out. fetchTools must then return immediately instead of
         // waiting out the handshake timeout a second time for tools/list.

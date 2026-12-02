@@ -146,7 +146,7 @@ public struct WebTools: ToolProvider {
         }
         
         do {
-            let response = try await NIOHTTP.send(
+            let response = try await HTTP.send(
                 method: "GET",
                 url: url,
                 headers: [
@@ -155,11 +155,11 @@ public struct WebTools: ToolProvider {
                 ],
                 timeout: 15
             )
-            guard (200..<300).contains(Int(response.status.code)) else {
+            guard (200..<300).contains(response.status) else {
                 return "Error: Server returned non-200 HTTP status."
             }
 
-            let data = try await NIOHTTP.bodyData(of: response, maxBytes: 8_000_000)
+            let data = try await HTTP.bodyData(of: response, maxBytes: 8_000_000)
             guard let htmlString = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) else {
                 return "Error: Failed to decode web page data."
             }
@@ -249,14 +249,14 @@ public struct WebTools: ToolProvider {
         guard let httpBody = try? JSONSerialization.data(withJSONObject: payload) else { return "Error serializing request" }
 
         do {
-            let response = try await NIOHTTP.send(
+            let response = try await HTTP.send(
                 method: "POST",
                 url: url,
                 headers: ["Content-Type": "application/json"],
                 body: httpBody,
                 timeout: 15
             )
-            let data = try await NIOHTTP.bodyData(of: response, maxBytes: 8_000_000)
+            let data = try await HTTP.bodyData(of: response, maxBytes: 8_000_000)
             guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let results = json["results"] as? [[String: Any]] else {
                 return "No results found."
@@ -280,7 +280,7 @@ public struct WebTools: ToolProvider {
         }
         
         do {
-            let response = try await NIOHTTP.send(
+            let response = try await HTTP.send(
                 method: "GET",
                 url: url,
                 headers: [
@@ -288,7 +288,7 @@ public struct WebTools: ToolProvider {
                 ],
                 timeout: 15
             )
-            let data = try await NIOHTTP.bodyData(of: response, maxBytes: 8_000_000)
+            let data = try await HTTP.bodyData(of: response, maxBytes: 8_000_000)
             guard let html = String(data: data, encoding: .utf8) else { return "Failed to read search response." }
             let text = cleanHTML(html)
             return String(text.prefix(3000)) // Cap response size

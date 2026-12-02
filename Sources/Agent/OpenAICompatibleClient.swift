@@ -6,9 +6,10 @@
 //
 
 import Foundation
-import AsyncHTTPClient
-import NIOCore
-import NIOFoundationEssentialsCompat
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import Helpers
 import Stores
 
 /// Client for any local AI server that speaks the OpenAI-compatible
@@ -19,7 +20,7 @@ public struct OpenAICompatibleClient: LLMClient {
     /// Transport seam: everything the client does over the network funnels
     /// through this closure. Production callers use the default; tests stub it
     /// with fabricated responses so no real connection is ever opened.
-    typealias Transport = @Sendable (HTTPClientRequest) async throws -> HTTPClientResponse
+    typealias Transport = @Sendable (URLRequest) async throws -> HTTPResponse
 
     private let endpoint: URL
     private let model: String
@@ -35,23 +36,24 @@ public struct OpenAICompatibleClient: LLMClient {
     // global-mutable-state check.
     private static nonisolated(unsafe) var debugLogCounter = 0
 
-    // A dedicated client with a read timeout matching the old URLSession idle
-    // timeout: fires only if NO bytes (including thinking tokens) arrive
-    // within the window, and leaves active thinking turns alive.
-    private static let httpClient: HTTPClient = {
-        let configuration = HTTPClient.Configuration(
-            timeout: .init(read: .seconds(300))
-        )
-        return HTTPClient(configuration: configuration)
-    }()
+    // Fires only if NO bytes (including thinking tokens) arrive for the
+    // window — active thinking turns and slow-but-steady streams are never
+    // cut by it (see the read loop below).
+    private static let idleTimeout: TimeInterval = 300
 
     public init(
         endpoint: URL,
         model: String = "default",
         debugLog: Bool = false
     ) {
+        // Dedicated session — no shared cache (Apple platforms; on Windows/Linux
+        // HTTP.send creates a fresh per-call session built from this configuration).
+        // The watchdog in HTTP.send bounds connect + response head; the body is
+        // not cut by it — the client-side idle watchdog is the real bound.
+        let session = URLSession(configuration: .ephemeral)
+        let timeout: TimeInterval = 300
         self.init(endpoint: endpoint, model: model, debugLog: debugLog) { request in
-            try await Self.httpClient.execute(request, timeout: .seconds(300))
+            try await HTTP.send(request: request, timeout: timeout, session: session)
         }
     }
 
@@ -75,9 +77,9 @@ public struct OpenAICompatibleClient: LLMClient {
         onContent: @escaping @Sendable (String) -> Void,
         onThought: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponse {
-        var request = HTTPClientRequest(url: endpoint.absoluteString)
-        request.method = .POST
-        request.headers.add(name: "Content-Type", value: "application/json")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let encodedBody = try encoder.encode(
@@ -88,15 +90,13 @@ public struct OpenAICompatibleClient: LLMClient {
                 slotId: slotId
             )
         )
-        var bodyBuffer = ByteBufferAllocator().buffer(capacity: encodedBody.count)
-        bodyBuffer.writeBytes(encodedBody)
-        request.body = .bytes(bodyBuffer)
+        request.httpBody = encodedBody
 
         if debugLog, let directory = debugLogDirectory {
             Self.writeDebugLog(encodedBody, to: directory)
         }
 
-        let response: HTTPClientResponse
+        let response: HTTPResponse
         do {
             response = try await transport(request)
         } catch is CancellationError {
@@ -105,15 +105,13 @@ public struct OpenAICompatibleClient: LLMClient {
             throw CancellationError()
         }
 
-        if !(200...299).contains(Int(response.status.code)) {
+        if !(200...299).contains(response.status) {
             var body = ""
             do {
-                let buffer = try await response.body.collect(upTo: 5_000_000)
-                if let data = buffer.getData(at: 0, length: buffer.readableBytes) {
-                    body = String(decoding: data, as: UTF8.self)
-                }
+                let data = try await HTTP.bodyData(of: response, maxBytes: 5_000_000)
+                body = String(decoding: data, as: UTF8.self)
             } catch {}
-            throw LLMError.httpStatus(Int(response.status.code), body: body)
+            throw LLMError.httpStatus(response.status, body: body)
         }
 
         var content = ""
@@ -168,8 +166,14 @@ public struct OpenAICompatibleClient: LLMClient {
         }
 
         do {
-            for try await byteBuffer in response.body {
-                lineBuffer.append(byteBuffer.getData(at: 0, length: byteBuffer.readableBytes) ?? Data())
+            let box = ChunkIteratorBox(response.body.makeAsyncIterator())
+            while true {
+                // One chunk at a time, racing the iterator against the idle
+                // watchdog: the watchdog fires only when NO bytes arrive for
+                // `idleTimeout` seconds — active thinking turns are never cut.
+                let chunk = try await nextChunk(from: box, idleTimeout: Self.idleTimeout)
+                guard let chunk else { break }
+                lineBuffer.append(chunk)
                 while let newline = lineBuffer.firstIndex(of: 0x0A) {
                     var lineData = lineBuffer[lineBuffer.startIndex..<newline]
                     if lineData.last == 0x0D {
@@ -225,6 +229,56 @@ public struct OpenAICompatibleClient: LLMClient {
             toolCalls: toolCalls,
             usage: usage
         )
+    }
+
+    // MARK: - Body Stream Iteration
+
+    /// Owns the SSE body iterator so the loop below can drive it from a
+    /// task-group race (a value-type iterator cannot be captured by an
+    /// escaping task closure).
+    private final class ChunkIteratorBox: @unchecked Sendable {
+        var iterator: HTTPBody.Iterator
+
+        init(_ iterator: HTTPBody.Iterator) {
+            self.iterator = iterator
+        }
+    }
+
+    /// Reads the next chunk from the body. Fires `URLError(.timedOut)` when
+    /// no bytes arrive for `idleTimeout` seconds (the caller maps that to
+    /// `streamInterrupted`); errors from the body stream propagate as-is.
+    private func nextChunk(from box: ChunkIteratorBox, idleTimeout: TimeInterval) async throws -> Data? {
+        enum Outcome: Sendable {
+            case chunk(Data)
+            case finished
+            case idle
+        }
+
+        let outcome: Outcome = try await withThrowingTaskGroup(of: Outcome.self) { group in
+            group.addTask {
+                if let chunk = try await box.iterator.next() {
+                    return .chunk(chunk)
+                }
+                return .finished
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(idleTimeout))
+                return .idle
+            }
+            guard let first = try await group.next() else { return .finished }
+            group.cancelAll()
+            return first
+        }
+
+        switch outcome {
+        case .chunk(let data):
+            return data
+        case .finished:
+            return nil
+        case .idle:
+            if Task.isCancelled { throw CancellationError() }
+            throw URLError(.timedOut)
+        }
     }
 
     // MARK: - SSE Parsing

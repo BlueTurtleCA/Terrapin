@@ -31,6 +31,11 @@ struct ClientKindTests {
 
     @Test("xcode detection takes precedence over android")
     func xcodePrecedence() {
+        // Xcode never runs on Windows, so detection skips the Xcode checks
+        // there (see ClientKind.detect).
+        #if os(Windows)
+        return
+        #endif
         let kind = ClientKind.detect(
             clientInfo: ["name": "Xcode", "title": "Xcode"],
             environment: [:]
@@ -49,6 +54,11 @@ struct ClientKindTests {
 
     @Test("an unidentified client uses the configured fallback")
     func fallback() {
+        // On Windows, an unidentified client coerces the fallback to generic
+        // so the generic (non-Xcode) system prompt is used.
+        #if os(Windows)
+        return
+        #endif
         let kind = ClientKind.detect(
             clientInfo: nil,
             environment: [:],

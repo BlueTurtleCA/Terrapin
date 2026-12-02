@@ -159,12 +159,33 @@ func loadPlatformInstructions() -> String {
 func bundledSkillFiles() -> [URL] {
     // The platform instruction files are also bundled .md files at the root,
     // but they are prompt blocks, not skills.
-    var files = (Bundle.module.urls(forResourcesWithExtension: "md", subdirectory: nil) ?? [])
+    var files = bundleMDURLs(subdirectory: nil)
         .filter { !$0.lastPathComponent.hasPrefix("platform_instructions_") }
     // Some toolchains preserve the source layout (skills/*.md) instead of
     // flattening; pick those up too.
-    if let nested = Bundle.module.urls(forResourcesWithExtension: "md", subdirectory: "skills") {
+    let nested = bundleMDURLs(subdirectory: "skills")
+    if !nested.isEmpty {
         files.append(contentsOf: nested)
     }
     return files
+}
+
+/// The bundled `.md` resource URLs, as `[URL]`.
+///
+/// The corelibs implementation of
+/// `Bundle.urls(forResourcesWithExtension:subdirectory:)` returns `[NSURL]?`
+/// instead of `[URL]?` (swift-corelibs-foundation#5446), so the conversion is
+/// spelled out explicitly there; on Apple platforms the call works as-is.
+private func bundleMDURLs(subdirectory: String?) -> [URL] {
+    guard let urls = Bundle.module.urls(forResourcesWithExtension: "md", subdirectory: subdirectory) else {
+        return []
+    }
+    #if canImport(Darwin)
+    return urls
+    #else
+    return urls.compactMap { url -> URL? in
+        guard let path = url.path else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+    #endif
 }

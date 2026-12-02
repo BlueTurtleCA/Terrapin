@@ -251,10 +251,13 @@ public struct SkillCatalog: Sendable {
     /// Returns nil when the file does not start with a closed `---`
     /// frontmatter block. Only single-line `key: value` pairs are supported.
     public static func parseSkillFile(_ contents: String) -> ParsedSkill? {
-        var lines = contents.components(separatedBy: "\n")
+        // Normalize CRLF before splitting (corelibs `components(separatedBy: "\n")`
+        // does not split CRLF content on some platforms).
+        var lines = contents
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
         guard !lines.isEmpty else { return nil }
         // Strip a UTF-8 BOM and surrounding whitespace from the opening line.
-        // whitespacesAndNewlines (not whitespaces) so CRLF line endings work.
         lines[0] = lines[0].trimmingCharacters(
             in: CharacterSet(charactersIn: "\u{FEFF}").union(.whitespacesAndNewlines)
         )

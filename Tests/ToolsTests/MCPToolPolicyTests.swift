@@ -16,6 +16,16 @@ private struct NoOpLogger: Loggable {
     func debug(_ message: String) {}
 }
 
+/// The stdio integration tests spawn `/bin/sh` fake servers; those POSIX
+/// utilities do not exist on Windows.
+private func requiresShell() -> Bool {
+    #if os(Windows)
+    return false
+    #else
+    return FileManager.default.isExecutableFile(atPath: "/bin/sh")
+    #endif
+}
+
 /// Records the tool_call (kind, title) pairs and tool_call_update statuses
 /// arriving via sendJSON.
 private final class CallRecorder: @unchecked Sendable {
@@ -198,6 +208,7 @@ struct MCPToolPolicyTests {
 
     @Test("definitions() applies the allowlist, routing does not")
     func allowlistAppliesToDefinitionsNotRouting() async throws {
+        guard requiresShell() else { return }
         let client = MCPStdioClient(
             descriptor: MCPServerDescriptor(
                 name: "fake",
@@ -260,6 +271,7 @@ struct MCPToolPolicyTests {
 
     @Test("definitions() withholds vision-gated tools for non-vision models")
     func visionGatedToolsWithheldFromDefinitions() async throws {
+        guard requiresShell() else { return }
         let client = MCPStdioClient(
             descriptor: MCPServerDescriptor(
                 name: "fake-vision",

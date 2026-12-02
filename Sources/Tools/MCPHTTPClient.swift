@@ -1,4 +1,4 @@
-//
+﻿//
 // Terrapin
 // Copyright (C) 2026 Blue Turtle Corporation
 // Author: David Gill
@@ -6,19 +6,19 @@
 //
 
 import Foundation
-import AsyncHTTPClient
-import NIOCore
-import NIOFoundationEssentialsCompat
-import NIOHTTP1
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import Helpers
 import Logger
 import Stores
 
 /// A live connection to one MCP server declared by the ACP client for a
-/// session. Both transport flavors — a spawned stdio process and a remote
-/// HTTP endpoint — implement it, so the ACP server can register, use, and
+/// session. Both transport flavors â€” a spawned stdio process and a remote
+/// HTTP endpoint â€” implement it, so the ACP server can register, use, and
 /// tear down connections uniformly.
 public protocol MCPClientHandle: ToolProvider {
-    /// Runs the MCP handshake (initialize → notifications/initialized).
+    /// Runs the MCP handshake (initialize â†’ notifications/initialized).
     func start() async throws
 
     /// Fetches every tool the server advertises (tools/list), unfiltered
@@ -27,7 +27,7 @@ public protocol MCPClientHandle: ToolProvider {
     func fetchTools() async -> [ToolDefinition]
 
     /// Every tool name the server advertises, unfiltered by the policy
-    /// allowlist — for internal routing (e.g. read_file → XcodeRead),
+    /// allowlist â€” for internal routing (e.g. read_file â†’ XcodeRead),
     /// which must reach tools the model is not offered directly.
     func advertisedToolNames() async -> [String]
 
@@ -58,11 +58,11 @@ public enum MCPHTTPClientError: Error, CustomStringConvertible {
 /// A client for one remote MCP server declared by the ACP client, speaking
 /// the two MCP HTTP transports:
 ///
-/// - `type: "http"` — Streamable HTTP (spec 2025-03-26): every JSON-RPC
+/// - `type: "http"` â€” Streamable HTTP (spec 2025-03-26): every JSON-RPC
 ///   message is its own POST; the response is either a single JSON document
 ///   or an SSE stream, and the negotiated `Mcp-Session-Id` header is
 ///   replayed on every subsequent request.
-/// - `type: "sse"` — the legacy HTTP+SSE transport (spec 2024-11-05): a
+/// - `type: "sse"` â€” the legacy HTTP+SSE transport (spec 2024-11-05): a
 ///   long-lived GET event stream whose first `endpoint` event names the URL
 ///   to POST messages to, and which carries every server message.
 ///
@@ -94,7 +94,9 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// does not report it); gates the policy's vision-required tools in
     /// definitions().
     private let supportsVision: Bool?
-    private let httpClient: HTTPClient
+    /// Dedicated session â€” no shared cache. Head-bounded by the watchdog in
+    /// `HTTP.send`; tool calls are long-lived and never cut by it.
+    private let session: URLSession
 
     private var url: URL?
     /// Mcp-Session-Id returned by the server at initialization (Streamable
@@ -148,11 +150,11 @@ public actor MCPHTTPClient: MCPClientHandle {
         // No idle read timeout here: tool calls can run for many minutes
         // without traffic; the per-request deadlines in `request()` are the
         // authoritative bounds.
-        self.httpClient = HTTPClient.shared
+        self.session = URLSession(configuration: .ephemeral)
     }
 
     /// True once `start()` has opened the connection (even if the server
-    /// never answered — a dead server simply yields no tools).
+    /// never answered â€” a dead server simply yields no tools).
     public var isStarted: Bool {
         started
     }
@@ -177,7 +179,7 @@ public actor MCPHTTPClient: MCPClientHandle {
     // MARK: - MCPClientHandle
 
     /// Opens the connection and runs the MCP handshake
-    /// (initialize → notifications/initialized). A server that starts but
+    /// (initialize â†’ notifications/initialized). A server that starts but
     /// never answers yields no tools: the initialized notification is
     /// skipped and fetchTools() short-circuits instead of waiting out
     /// another timeout. Only an unusable URL throws.
@@ -195,7 +197,8 @@ public actor MCPHTTPClient: MCPClientHandle {
         if kind == .sse {
             // The legacy transport names its POST endpoint in the first
             // event of the stream, so the stream must be open before
-            // initialize.
+            // initialize. The stream stays open for the life of the client:
+            // its body is consumed by the pump below, never by a timeout.
             await openSSEStream()
             guard await waitForEndpoint(timeout: handshakeTimeout) != nil else {
                 logger.debug("MCP server '\(descriptor.name)': no endpoint event on the SSE stream")
@@ -273,9 +276,9 @@ public actor MCPHTTPClient: MCPClientHandle {
             // DELETE explicitly terminates the session on the server (best
             // effort; some servers answer 405).
             var request = makeRequest(url: url, method: "DELETE")
-            request.headers.add(name: "Accept", value: "application/json, text/event-stream")
-            if let response = try? await httpClient.execute(request, timeout: .seconds(10)) {
-                _ = try? await response.body.collect(upTo: 1_000_000)
+            request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+            if let response = try? await HTTP.send(request: request, timeout: 10, session: session) {
+                _ = try? await HTTP.bodyData(of: response, maxBytes: 1_000_000)
             }
         }
         ssePump?.cancel()
@@ -570,7 +573,7 @@ public actor MCPHTTPClient: MCPClientHandle {
     // MARK: - Streamable HTTP Transport
 
     /// POSTs one serialized JSON-RPC message to the MCP endpoint and
-    /// drains the full response — a single JSON document or an SSE stream
+    /// drains the full response â€” a single JSON document or an SSE stream
     /// (spec 2025-03-26). Inbound messages are dispatched for
     /// correlation; the read is deadline-bounded so a server that streams
     /// forever cannot wedge the call.
@@ -578,23 +581,21 @@ public actor MCPHTTPClient: MCPClientHandle {
         guard let url else { return }
 
         var request = makeRequest(url: url, method: "POST")
-        request.headers.add(name: "Content-Type", value: "application/json")
-        request.headers.add(name: "Accept", value: "application/json, text/event-stream")
-        var buffer = ByteBufferAllocator().buffer(capacity: body.count)
-        buffer.writeBytes(body)
-        request.body = .bytes(buffer)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
+        request.httpBody = body
 
         do {
-            let response = try await httpClient.execute(request, timeout: .seconds(Int64(timeout)))
+            let response = try await HTTP.send(request: request, timeout: timeout, session: session)
             captureSessionID(from: response)
-            let status = Int(response.status.code)
-            let contentType = (response.headers.first(name: "content-type") ?? "").lowercased()
+            let status = response.status
+            let contentType = (response.first(name: "content-type") ?? "").lowercased()
 
             if status == 200, contentType.contains("text/event-stream") {
                 await readSSEEvents(response.body, deadline: Date().addingTimeInterval(timeout))
             } else {
-                let buffer = try await response.body.collect(upTo: 20_000_000)
-                if let data = buffer.getData(at: 0, length: buffer.readableBytes) {
+                let data = try await HTTP.bodyData(of: response, maxBytes: 20_000_000)
+                if !data.isEmpty {
                     await dispatchResponseBody(data, status: status)
                 }
             }
@@ -604,7 +605,7 @@ public actor MCPHTTPClient: MCPClientHandle {
     }
 
     /// A non-stream POST response: a single JSON-RPC message, a JSON-RPC
-    /// batch array, or — on 4xx — often a JSON-RPC error object in the
+    /// batch array, or â€” on 4xx â€” often a JSON-RPC error object in the
     /// body.
     private func dispatchResponseBody(_ data: Data, status: Int) async {
         guard !data.isEmpty else { return }
@@ -620,9 +621,9 @@ public actor MCPHTTPClient: MCPClientHandle {
 
     /// Captures the Mcp-Session-Id the server assigns at initialization;
     /// every subsequent request must replay it.
-    private func captureSessionID(from response: HTTPClientResponse) {
+    private func captureSessionID(from response: HTTPResponse) {
         guard
-            let value = response.headers.first(name: "Mcp-Session-Id"),
+            let value = response.first(name: "Mcp-Session-Id"),
             !value.isEmpty
         else { return }
         serverSessionID = value
@@ -636,15 +637,12 @@ public actor MCPHTTPClient: MCPClientHandle {
     private func openSSEStream() async {
         guard let url else { return }
         var request = makeRequest(url: url, method: "GET")
-        request.headers.add(name: "Accept", value: "text/event-stream")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
         do {
-            let response = try await httpClient.execute(
-                request,
-                timeout: .seconds(Int64(handshakeTimeout))
-            )
-            let status = Int(response.status.code)
-            let contentType = response.headers.first(name: "content-type") ?? ""
+            let response = try await HTTP.send(request: request, timeout: handshakeTimeout, session: session)
+            let status = response.status
+            let contentType = response.first(name: "content-type") ?? ""
             guard (200..<300).contains(status), contentType.contains("text/event-stream") else {
                 logger.debug("MCP '\(descriptor.name)': SSE stream open refused")
                 return
@@ -662,15 +660,13 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// response arrives on the event stream.
     private func postToSSEEndpoint(_ body: Data, _ endpoint: URL) async {
         var request = makeRequest(url: endpoint, method: "POST")
-        request.headers.add(name: "Content-Type", value: "application/json")
-        var buffer = ByteBufferAllocator().buffer(capacity: body.count)
-        buffer.writeBytes(body)
-        request.body = .bytes(buffer)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
 
         do {
-            let response = try await httpClient.execute(request, timeout: .seconds(10))
-            _ = try? await response.body.collect(upTo: 5_000_000)
-            let status = Int(response.status.code)
+            let response = try await HTTP.send(request: request, timeout: 10, session: session)
+            _ = try? await HTTP.bodyData(of: response, maxBytes: 5_000_000)
+            let status = response.status
             if !(200..<300).contains(status) {
                 logger.debug("MCP '\(descriptor.name)': POST to the SSE endpoint returned \(status)")
             }
@@ -707,7 +703,7 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// deadline is given (a Streamable HTTP POST response), the read stops
     /// at the deadline instead of waiting for the server to close the
     /// stream.
-    private func readSSEEvents(_ bytes: HTTPClientResponse.Body, deadline: Date?) async {
+    private func readSSEEvents(_ body: HTTPBody, deadline: Date?) async {
         // Lines are split manually from raw chunks: the AsyncSequence yields
         // arbitrary chunk sizes, and the blank line is what delimits SSE events.
         var eventName = ""
@@ -715,9 +711,8 @@ public actor MCPHTTPClient: MCPClientHandle {
         var buffer = Data()
 
         do {
-            for try await chunk in bytes {
-                guard let chunkData = chunk.getData(at: 0, length: chunk.readableBytes) else { continue }
-                buffer.append(chunkData)
+            for try await chunk in body {
+                buffer.append(chunk)
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     var lineData = buffer.prefix(upTo: newline)
                     buffer.removeSubrange(buffer.startIndex...newline)
@@ -794,14 +789,14 @@ public actor MCPHTTPClient: MCPClientHandle {
 
     /// A request to the server carrying the declared auth headers plus the
     /// negotiated Mcp-Session-Id (Streamable HTTP).
-    private func makeRequest(url: URL, method: String) -> HTTPClientRequest {
-        var request = HTTPClientRequest(url: url.absoluteString)
-        request.method = HTTPMethod(rawValue: method.uppercased())
+    private func makeRequest(url: URL, method: String) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = method.uppercased()
         for (key, value) in descriptor.headers {
-            request.headers.add(name: key, value: value)
+            request.setValue(value, forHTTPHeaderField: key)
         }
         if let serverSessionID {
-            request.headers.add(name: "Mcp-Session-Id", value: serverSessionID)
+            request.setValue(serverSessionID, forHTTPHeaderField: "Mcp-Session-Id")
         }
         return request
     }
@@ -819,7 +814,7 @@ public actor MCPHTTPClient: MCPClientHandle {
 
         let timestamp = ISO8601DateFormatter().string(from: Date())
         let entry =
-            "\n===== \(timestamp) — \(server)/\(name) =====\n" +
+            "\n===== \(timestamp) â€” \(server)/\(name) =====\n" +
             "args: \(argsJSON)\n" +
             "result: \(result)\n"
         do {

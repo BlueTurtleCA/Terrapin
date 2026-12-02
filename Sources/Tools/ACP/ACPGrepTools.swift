@@ -128,7 +128,11 @@ extension ACPClientTools {
                   !content.contains("\0")
             else { continue }
             
-            for (index, line) in content.components(separatedBy: .newlines).enumerated() {
+            // Normalize CRLF first: `.newlines` splitting can leave empty
+            // elements between CR and LF on some platforms, shifting line
+            // numbers.
+            let normalized = content.replacingOccurrences(of: "\r\n", with: "\n")
+            for (index, line) in normalized.components(separatedBy: "\n").enumerated() {
                 let matched: Bool
                 if let regex {
                     matched = regex.firstMatch(

@@ -502,6 +502,18 @@ public struct Agent: Sendable {
 
     // MARK: - Debug Replay
 
+    /// Recognises an absolute path in either POSIX/Unix or Windows form
+    /// (drive letter or UNC root).
+    private static func isAbsolutePath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        if path.hasPrefix("/") || path.hasPrefix("\\\\") { return true }
+        let scalars = Array(path.unicodeScalars)
+        guard scalars.count >= 2 else { return false }
+        let first = scalars[0].value
+        let isLetter = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+        return isLetter && scalars[1].value == 58
+    }
+
     /// Parses a `/debug <file>` prompt into a file path, or nil when the
     /// prompt is not a debug command.
     private static func debugFilePath(in prompt: String) -> String? {
@@ -523,7 +535,7 @@ public struct Agent: Sendable {
         onChunk: @escaping @Sendable (String) -> Void,
         onSendJSON: @escaping @Sendable ([String: Any]) -> Void
     ) async {
-        let filePath = path.hasPrefix("/") ? path : cwd + "/" + path
+        let filePath = Self.isAbsolutePath(path) ? path : cwd + "/" + path
 
         guard let contents = try? String(contentsOfFile: filePath, encoding: .utf8) else {
             logger.debug("/debug: could not read \(filePath)")
