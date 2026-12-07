@@ -83,7 +83,7 @@ public extension MCPToolPolicy {
             .xcode
         case .androidstudio:
             .androidStudio
-        case .generic:
+        case .snail, .generic:
             .unrestricted
         }
     }

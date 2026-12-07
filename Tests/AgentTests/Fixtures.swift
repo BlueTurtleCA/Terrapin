@@ -322,7 +322,10 @@ func makeAgentHarness(
     platformInstructions: String = "",
     skills: [Skill] = [],
     slotCount: Int = 1,
-    supportsVision: Bool? = nil
+    supportsVision: Bool? = nil,
+    /// Wires the real `PlanTools` (update_plan) against the harness store,
+    /// so plan tests exercise the production provider rather than a fake.
+    planTools: Bool = false
 ) -> AgentHarness {
     let temp = TempDirectory()
     let store = SessionStore(
@@ -330,9 +333,12 @@ func makeAgentHarness(
         sessionsDirectory: temp.url.appendingPathComponent("sessions")
     )
     let provider = FakeToolProvider(tools: tools, results: results, images: images)
+    let registryProviders: [any ToolProvider] = planTools
+        ? [provider, PlanTools(store: store)]
+        : [provider]
     let agent = Agent(
         llmClient: llm,
-        toolRegistry: ToolRegistry([provider]),
+        toolRegistry: ToolRegistry(registryProviders),
         sessionStore: store,
         contextWindow: contextWindow,
         systemPromptTemplates: templates,

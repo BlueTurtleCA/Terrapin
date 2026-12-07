@@ -11,6 +11,7 @@ import Stores
 import Testing
 
 @testable import Agent
+@testable import Helpers
 
 /// A history of `count` 350-char messages (100 estimated tokens each).
 private func bigHistory(count: Int) -> [ChatMessage] {
@@ -75,7 +76,8 @@ struct CompactCommandTests {
 
         let expected = ContextManager.compactHistory(history, maxTokens: 1000, force: true)
         #expect(expected.compacted)
-        #expect(expected.messagesRemoved == 3)
+        // The first user message survives in the head block.
+        #expect(expected.messagesRemoved == 2)
         #expect(expected.messagesKept == 5)
 
         let compactions = recorder.updates("compaction_update")
@@ -113,13 +115,64 @@ struct CompactCommandTests {
         #expect(recorder.updates("usage_update").isEmpty)
         let chunk = recorder.chunks.first ?? ""
         #expect(chunk.hasPrefix("ℹ️ Compacted conversation:"))
-        #expect(chunk.contains("removed 3 older messages"))
+        #expect(chunk.contains("removed 2 older messages"))
         #expect(chunk.contains("kept the most recent 5 messages"))
         // No token counts in the user-facing message, and a trailing
         // newline so inline-rendering clients start the model's next
         // message on its own line.
         #expect(!chunk.contains("tokens"))
         #expect(chunk.hasSuffix("\n"))
+    }
+
+    @Test("/compact evicts stale tool results without dropping messages")
+    func compactEvictionOnly() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: []),
+            contextWindow: 1000
+        )
+        // Two oversized tool results dominate the history; evicting them
+        // brings the estimate under the limit while keeping every message.
+        let history: [ChatMessage] = [
+            ChatMessage(role: "system", content: String(repeating: "x", count: 700)),
+            ChatMessage(role: "user", content: String(repeating: "x", count: 350)),
+            ChatMessage(
+                role: "tool",
+                content: String(repeating: "x", count: 2450),
+                toolCallId: "c1",
+                name: "read_file"
+            ),
+            ChatMessage(
+                role: "tool",
+                content: String(repeating: "x", count: 2450),
+                toolCallId: "c2",
+                name: "read_file"
+            ),
+            ChatMessage(
+                role: "tool",
+                content: String(repeating: "x", count: 350),
+                toolCallId: "c3",
+                name: "grep"
+            ),
+        ]
+        await harness.store.saveHistory(history, for: harness.sessionId)
+        let recorder = Recorder()
+        await harness.run(prompt: "/compact", supportsCompaction: true, recorder: recorder)
+
+        // No messages were dropped, so there is no compaction event; the
+        // usage update alone reports the trim.
+        #expect(recorder.updates("compaction_update").isEmpty)
+        let usages = recorder.updates("usage_update")
+        #expect(usages.count == 1)
+        #expect(usages[0]["size"] as? Int == 1000)
+
+        let saved = await harness.store.history(for: harness.sessionId) ?? []
+        #expect(saved.count == 5)
+        #expect(saved[2].content == ContextManager.evictionMarker(for: "read_file"))
+        #expect(saved[2].toolCallId == "c1")
+        #expect(saved[3].content == ContextManager.evictionMarker(for: "read_file"))
+        // The tool result inside the keep window is untouched.
+        #expect(saved[4].content == history[4].content)
+        #expect(harness.llm.callCount == 0)
     }
 
     @Test("/compact on the last line of a multi-line prompt compacts")
@@ -167,11 +220,13 @@ struct CompactCommandTests {
         #expect(usages.count == 2)
         #expect(usages.allSatisfy { $0["size"] as? Int == 1000 })
 
-        // The model sees the compaction notice pair, not the old history.
+        // The model sees the original request, then the compaction notice
+        // pair — not the old history.
         let firstCall = harness.llm.calls[0].messages
         #expect(firstCall[0].role == "user")
-        #expect(firstCall[0].content?.contains("compacted") == true)
-        #expect(firstCall[1].role == "assistant")
+        #expect(firstCall[0].content?.hasPrefix("xxx") == true)
+        #expect(firstCall[1].content?.contains("compacted") == true)
+        #expect(firstCall[2].role == "assistant")
         #expect(firstCall.last?.content == "new prompt")
     }
 
@@ -241,8 +296,11 @@ struct CompactCommandTests {
         #expect(recorder.updates("compaction_update").count == 1)
 
         let secondCall = harness.llm.calls[1].messages
-        #expect(secondCall[1].role == "user")
-        #expect(secondCall[1].content?.contains("compacted") == true)
+        // The head block keeps the system prompt and the original request,
+        // then the compaction notice pair.
+        #expect(secondCall[0].role == "system")
+        #expect(secondCall[1].content == "go")
+        #expect(secondCall[2].content?.contains("compacted") == true)
     }
 }
 

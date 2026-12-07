@@ -22,6 +22,9 @@ public actor SessionStore {
     // by the server when it reports usage, estimated after compaction. Lets
     // a new turn decide compaction from real numbers on its first check.
     private var lastUsageTokens: [String: Int] = [:]
+    // The agent's current working plan per session, reported through the
+    // update_plan tool. Re-injected into the history on compaction.
+    private var plans: [String: [PlanEntry]] = [:]
     private let sessionsDirectory: URL
     private let logger: Loggable
     
@@ -114,6 +117,17 @@ public actor SessionStore {
         lastUsageTokens[sessionId] = tokens
         persist(sessionId)
     }
+
+    // The agent's current working plan for the session, if it has reported
+    // one through the update_plan tool.
+    public func currentPlan(for sessionId: String) -> [PlanEntry]? {
+        plans[sessionId]
+    }
+
+    public func setPlan(_ plan: [PlanEntry], for sessionId: String) {
+        plans[sessionId] = plan
+        persist(sessionId)
+    }
     
     // Get chat history or fallback to standard system prompt
     public func getHistory(for sessionId: String, defaultSystemPrompt: String) -> [ChatMessage] {
@@ -157,6 +171,7 @@ public actor SessionStore {
         if let tokens = record.lastUsageTokens {
             lastUsageTokens[sessionId] = tokens
         }
+        plans[sessionId] = record.plan
         histories[sessionId] = record.history
         return true
     }
@@ -199,6 +214,7 @@ public actor SessionStore {
         networkStates[sessionId] = nil
         contextWindows[sessionId] = nil
         lastUsageTokens[sessionId] = nil
+        plans[sessionId] = nil
         do {
             try FileManager.default.removeItem(at: fileURL(for: sessionId))
         } catch let error as NSError where
@@ -220,6 +236,7 @@ public actor SessionStore {
         var networkState: Bool?
         var contextWindow: Int?
         var lastUsageTokens: Int?
+        var plan: [PlanEntry]?
     }
 
     /// File for a session. Session IDs are normally UUIDs, but clients may
@@ -274,7 +291,8 @@ public actor SessionStore {
             history: histories[sessionId] ?? [],
             networkState: networkStates[sessionId],
             contextWindow: contextWindows[sessionId],
-            lastUsageTokens: lastUsageTokens[sessionId]
+            lastUsageTokens: lastUsageTokens[sessionId],
+            plan: plans[sessionId]
         )
         do {
             try FileManager.default.createDirectory(

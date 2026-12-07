@@ -103,6 +103,14 @@ public struct Agent: Sendable {
             return
         }
 
+        // Xcode keeps the placeholder plan updates emitted around tool calls
+        // instead of the real update_plan tool: it needs a plan notification
+        // to show artifacts, but never renders the plan itself. Every other
+        // client gets the tool and the plan updates it produces.
+        let tools = tools.filter {
+            client != .xcode || $0.function.name != "update_plan"
+        }
+
         // Check connectivity before building the prompt so a session that
         // starts offline gets the warning in its system prompt.
         let online = await networkMonitor.isOnline
@@ -193,7 +201,8 @@ public struct Agent: Sendable {
                 maxTokens: contextWindow,
                 knownTokens: actualBaseTokens.map {
                     Self.knownTokens(base: $0, baseCount: actualBaseCount, history: history)
-                }
+                },
+                planEntries: await sessionStore.currentPlan(for: sessionId)
             )
             let usagePercent = contextWindow > 0
                 ? Double(compaction.tokensBefore) / Double(contextWindow) * 100
@@ -203,8 +212,11 @@ public struct Agent: Sendable {
             )
             history = compaction.messages
             if compaction.compacted {
+                let evictedNote = compaction.toolResultsEvicted > 0
+                    ? ", evicted \(compaction.toolResultsEvicted) stale tool results"
+                    : ""
                 logger.debug(
-                    "Compacted history: removed \(compaction.messagesRemoved) messages (\(compaction.tokensBefore) -> \(compaction.tokensAfter) tokens) — session \(sessionId)"
+                    "Compacted history: removed \(compaction.messagesRemoved) messages\(evictedNote) (\(compaction.tokensBefore) -> \(compaction.tokensAfter) tokens) — session \(sessionId)"
                 )
                 // The measured base no longer matches the shrunk history;
                 // adopt the post-compaction size as the new base.
@@ -284,22 +296,28 @@ public struct Agent: Sendable {
                     )
                 )
                 
-                onSendJSON([
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": [
-                        "sessionId": sessionId,
-                        "update": [
-                            "sessionUpdate": "plan",
-                            "entries": [
-                                [
-                                    "content": "Enable artifacts",
-                                    "status": "in_progress"
+                // Xcode refuses to show artifacts unless a plan is enabled,
+                // yet never renders the plan itself — so it gets a fixed
+                // placeholder. Other clients track the real plan through the
+                // update_plan tool instead.
+                if client == .xcode {
+                    onSendJSON([
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": [
+                            "sessionId": sessionId,
+                            "update": [
+                                "sessionUpdate": "plan",
+                                "entries": [
+                                    [
+                                        "content": "Enable artifacts",
+                                        "status": "in_progress"
+                                    ]
                                 ]
                             ]
                         ]
-                    ]
-                ])
+                    ])
+                }
 
                 // Execute tools and append results back to chat history
                 for call in response.toolCalls {
@@ -340,22 +358,24 @@ public struct Agent: Sendable {
                     history.append(toolMessage)
                 }
                 
-                onSendJSON([
-                    "jsonrpc": "2.0",
-                    "method": "session/update",
-                    "params": [
-                        "sessionId": sessionId,
-                        "update": [
-                            "sessionUpdate": "plan",
-                            "entries": [
-                                [
-                                    "content": "Enable artifacts",
-                                    "status": "completed"
+                if client == .xcode {
+                    onSendJSON([
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": [
+                            "sessionId": sessionId,
+                            "update": [
+                                "sessionUpdate": "plan",
+                                "entries": [
+                                    [
+                                        "content": "Enable artifacts",
+                                        "status": "completed"
+                                    ]
                                 ]
                             ]
                         ]
-                    ]
-                ])
+                    ])
+                }
 
                 // The tool results grew the context; refresh the client's
                 // reading with the best current estimate.
@@ -418,9 +438,17 @@ public struct Agent: Sendable {
         // server-measured "before" with a character-based "after" estimate,
         // which reads wildly off (2x or more) against the server's real
         // tokenizer count, so they are not worth showing to the user.
-        let summary = """
-            Compacted conversation: removed \(compaction.messagesRemoved) older messages; kept the most recent \(compaction.messagesKept) messages.
-            """
+        let summary: String
+        if compaction.messagesRemoved == 0, compaction.toolResultsEvicted > 0 {
+            summary =
+                "Context trimmed: evicted \(compaction.toolResultsEvicted) stale tool results to stay within the context window."
+        } else if compaction.toolResultsEvicted > 0 {
+            summary =
+                "Compacted conversation: removed \(compaction.messagesRemoved) older messages and evicted \(compaction.toolResultsEvicted) stale tool results; kept the most recent \(compaction.messagesKept) messages."
+        } else {
+            summary =
+                "Compacted conversation: removed \(compaction.messagesRemoved) older messages; kept the most recent \(compaction.messagesKept) messages."
+        }
 
         guard supportsCompaction else {
             // Trailing newline: clients that render agent_message_chunk
@@ -430,27 +458,33 @@ public struct Agent: Sendable {
             return
         }
 
-        onSendJSON([
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": [
-                "sessionId": sessionId,
-                "update": [
-                    "sessionUpdate": "compaction_update",
-                    "compactionId": "cmp_\(UUID().uuidString)",
-                    "status": "completed",
-                    "summary": [
-                        ["type": "text", "text": summary],
-                    ],
-                    "_meta": [
-                        "messagesRemoved": compaction.messagesRemoved,
-                        "messagesKept": compaction.messagesKept,
-                        "tokensBefore": compaction.tokensBefore,
-                        "tokensAfter": compaction.tokensAfter,
+        // An eviction-only pass keeps every message, so there is no
+        // compaction event to report; the usage update below is the whole
+        // notification.
+        if !compaction.evictionOnly {
+            onSendJSON([
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": [
+                    "sessionId": sessionId,
+                    "update": [
+                        "sessionUpdate": "compaction_update",
+                        "compactionId": "cmp_\(UUID().uuidString)",
+                        "status": "completed",
+                        "summary": [
+                            ["type": "text", "text": summary],
+                        ],
+                        "_meta": [
+                            "messagesRemoved": compaction.messagesRemoved,
+                            "messagesKept": compaction.messagesKept,
+                            "tokensBefore": compaction.tokensBefore,
+                            "tokensAfter": compaction.tokensAfter,
+                            "toolResultsEvicted": compaction.toolResultsEvicted,
+                        ],
                     ],
                 ],
-            ],
-        ])
+            ])
+        }
 
         // Report the post-compaction context usage so clients with a context
         // meter can update. usage_update requires no client capability.
@@ -559,10 +593,11 @@ public struct Agent: Sendable {
             history,
             maxTokens: contextWindow,
             force: true,
-            knownTokens: await sessionStore.lastUsageTokens(for: sessionId)
+            knownTokens: await sessionStore.lastUsageTokens(for: sessionId),
+            planEntries: await sessionStore.currentPlan(for: sessionId)
         )
         logger.debug(
-            "/compact: \(compaction.tokensBefore) estimated tokens, compacted=\(compaction.compacted), removed=\(compaction.messagesRemoved) — session \(sessionId)"
+            "/compact: \(compaction.tokensBefore) estimated tokens, compacted=\(compaction.compacted), removed=\(compaction.messagesRemoved), evicted=\(compaction.toolResultsEvicted) — session \(sessionId)"
         )
 
         guard compaction.compacted else {
@@ -572,7 +607,7 @@ public struct Agent: Sendable {
             return
         }
 
-        guard compaction.messagesRemoved > 0 else {
+        guard compaction.messagesRemoved > 0 || compaction.toolResultsEvicted > 0 else {
             onChunk(
                 "ℹ️ /compact: the conversation already fits within the keep budget (\(Self.formatTokens(compaction.tokensAfter)) estimated tokens); nothing was dropped."
             )

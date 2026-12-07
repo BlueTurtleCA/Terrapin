@@ -76,6 +76,7 @@ let package = Package(
                 .process("Resources/system_prompt_xcode.md"),
                 .process("Resources/system_prompt_generic.md"),
                 .process("Resources/system_prompt_androidstudio.md"),
+                .process("Resources/system_prompt_snail.md"),
                 .process("Resources/platform_instructions_mac.md"),
                 .process("Resources/platform_instructions_windows.md"),
                 .process("Resources/platform_instructions_linux.md"),

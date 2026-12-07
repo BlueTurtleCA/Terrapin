@@ -15,9 +15,24 @@ import Stores
 
 /// Builds a message whose content is exactly `chars` characters long.
 /// At the 3.5 chars/token rate: 350 chars = 100 tokens, 700 = 200,
-/// 1050 = 300, 1750 = 500, 3500 = 1000.
+/// 1050 = 300, 1750 = 500, 2450 = 700, 3500 = 1000.
 private func message(_ role: String, chars: Int) -> ChatMessage {
     ChatMessage(role: role, content: String(repeating: "x", count: chars))
+}
+
+/// Builds a tool-result message whose content is exactly `chars` characters
+/// long, with the call identity fields an evicted result must preserve.
+private func toolMessage(
+    _ chars: Int,
+    name: String = "read_file",
+    callId: String = "call_1"
+) -> ChatMessage {
+    ChatMessage(
+        role: "tool",
+        content: String(repeating: "x", count: chars),
+        toolCallId: callId,
+        name: name
+    )
 }
 
 /// Compares two message lists field by field (ChatMessage is not Equatable).
@@ -153,7 +168,9 @@ struct CompactHistoryTests {
         #expect(result.tokensBefore == 800)
         // keepBudget is 500 tokens, so the five most recent messages fit
         #expect(result.messagesKept == 5)
-        #expect(result.messagesRemoved == 3)
+        // The first user message survives in the head block, so only the
+        // two middle messages between it and the window are dropped.
+        #expect(result.messagesRemoved == 2)
     }
 
     @Test func forceStillRequiresMoreThanFourMessages() {
@@ -187,10 +204,10 @@ struct CompactHistoryTests {
         #expect(result.tokensBefore == 950)
     }
 
-    @Test func compactionKeepsSystemMessageAndNoticePair() {
+    @Test func compactionKeepsSystemMessageFirstUserMessageAndNoticePair() {
         let history = [
             message("system", chars: 350),     // 100 tokens
-            message("user", chars: 1750),      // 500
+            message("user", chars: 1750),      // 500 — the original request
             message("assistant", chars: 1750), // 500
             message("user", chars: 1750),      // 500
             message("assistant", chars: 1750), // 500
@@ -200,31 +217,31 @@ struct CompactHistoryTests {
         let result = ContextManager.compactHistory(history, maxTokens: 1000)
 
         #expect(result.compacted)
-        #expect(result.messages.count == 4)
+        #expect(result.messages.count == 5)
         #expect(result.messages[0].role == "system")
         #expect(result.messages[0].content == history[0].content)
+        // The first user message survives before the notice pair, so the
+        // original request stays visible to the model.
         #expect(result.messages[1].role == "user")
+        #expect(result.messages[1].content == history[1].content)
+        #expect(result.messages[2].role == "user")
+        #expect(result.messages[2].content == ContextManager.compactionNotice)
+        #expect(result.messages[3].role == "assistant")
         #expect(
-            result.messages[1].content
-                == "System Note: Older conversation turns were compacted to stay within the context window limit."
-        )
-        #expect(result.messages[2].role == "assistant")
-        #expect(
-            result.messages[2].content
-                == "Understood. I will continue focusing on your latest commands using the existing workspace state."
+            result.messages[3].content == ContextManager.compactionAcknowledgement
         )
         // keepBudget is 500 tokens, so only the final 500-token message fits
-        #expect(result.messages[3].role == "user")
-        #expect(result.messages[3].content == history[5].content)
-        // Stats: the 4 middle messages were dropped; the system message and
-        // the final message survived.
-        #expect(result.messagesRemoved == 4)
+        #expect(result.messages[4].role == "user")
+        #expect(result.messages[4].content == history[5].content)
+        // Stats: the 3 middle messages were dropped; the system message, the
+        // first user message, and the final message survived.
+        #expect(result.messagesRemoved == 3)
         #expect(result.messagesKept == 1)
         #expect(result.tokensBefore == 2600)
         #expect(result.tokensAfter < result.tokensBefore)
     }
 
-    @Test func compactionWithoutSystemMessageStartsWithNotice() {
+    @Test func compactionWithoutSystemMessageKeepsFirstUserThenNotice() {
         let history = (0..<5).map { i in
             message(i.isMultiple(of: 2) ? "user" : "assistant", chars: 1750)
         }
@@ -232,13 +249,58 @@ struct CompactHistoryTests {
         let result = ContextManager.compactHistory(history, maxTokens: 1000)
 
         #expect(result.compacted)
-        #expect(result.messages.count == 3)
-        #expect(result.messages[0].role == "user")
-        #expect(result.messages[0].content?.contains("compacted") == true)
-        #expect(result.messages[1].role == "assistant")
-        #expect(result.messages[2].content == history[4].content)
-        #expect(result.messagesRemoved == 4)
+        #expect(result.messages.count == 4)
+        #expect(result.messages[0].content == history[0].content)
+        #expect(result.messages[1].content == ContextManager.compactionNotice)
+        #expect(result.messages[2].content == ContextManager.compactionAcknowledgement)
+        #expect(result.messages[3].content == history[4].content)
+        #expect(result.messagesRemoved == 3)
         #expect(result.messagesKept == 1)
+    }
+
+    @Test func secondCompactionInsertsNoticeAfterThePreviousOne() {
+        // A history that was already compacted once: the head block keeps the
+        // original request and the prior notice pair, and the new notice is
+        // inserted after them.
+        let history = [
+            message("system", chars: 350),   // 100 tokens
+            message("user", chars: 350),     // 100 — the original request
+            ChatMessage(role: "user", content: ContextManager.compactionNotice),
+            ChatMessage(role: "assistant", content: ContextManager.compactionAcknowledgement),
+            message("assistant", chars: 1750), // 500
+            message("user", chars: 1750),      // 500
+            message("assistant", chars: 1750), // 500
+        ]
+        let result = ContextManager.compactHistory(history, maxTokens: 1000)
+
+        #expect(result.compacted)
+        // system + original request + prior notice pair + new notice pair
+        // + the recent window.
+        #expect(result.messages.count == 7)
+        #expect(result.messages[1].content == history[1].content)
+        #expect(result.messages[2].content == ContextManager.compactionNotice)
+        #expect(result.messages[3].content == ContextManager.compactionAcknowledgement)
+        #expect(result.messages[4].content == ContextManager.compactionNotice)
+        #expect(result.messages[5].content == ContextManager.compactionAcknowledgement)
+        #expect(result.messages[6].content == history[6].content)
+    }
+
+    @Test func firstUserMessageIsNotDuplicatedWhenItIsInsideTheKeepWindow() {
+        let history = (0..<5).map { i in
+            message(i.isMultiple(of: 2) ? "user" : "assistant", chars: 350) // 100 each
+        }
+        // 500 tokens fit the 500-token keep budget exactly, so the window
+        // covers the whole history; the head block must not duplicate it.
+        let result = ContextManager.compactHistory(history, maxTokens: 1000, force: true)
+
+        #expect(result.compacted)
+        #expect(result.messages.count == 7)
+        #expect(result.messages[0].content == history[0].content)
+        #expect(result.messages[1].content == ContextManager.compactionNotice)
+        #expect(result.messages[2].content == ContextManager.compactionAcknowledgement)
+        #expect(result.messages[3].content == history[1].content)
+        #expect(result.messagesRemoved == 0)
+        #expect(result.messagesKept == 4)
     }
 
     @Test func multipleRecentMessagesAreKeptWhileBudgetAllows() {
@@ -254,10 +316,12 @@ struct CompactHistoryTests {
         let result = ContextManager.compactHistory(history, maxTokens: 1000)
 
         #expect(result.compacted)
-        #expect(result.messages.count == 5)
-        #expect(result.messages[3].content == history[4].content)
-        #expect(result.messages[4].content == history[5].content)
-        #expect(result.messagesRemoved == 3)
+        // head block (system + first user) + notice pair + two window messages
+        #expect(result.messages.count == 6)
+        #expect(result.messages[1].content == history[1].content)
+        #expect(result.messages[4].content == history[4].content)
+        #expect(result.messages[5].content == history[5].content)
+        #expect(result.messagesRemoved == 2)
         #expect(result.messagesKept == 2)
     }
 
@@ -272,10 +336,10 @@ struct CompactHistoryTests {
         let result = ContextManager.compactHistory(history, maxTokens: 1000)
 
         #expect(result.compacted)
-        #expect(result.messages.count == 4)
-        #expect(result.messages[3].role == "assistant")
-        #expect(result.messages[3].content?.count == 3500)
-        #expect(result.messagesRemoved == 3)
+        #expect(result.messages.count == 5)
+        #expect(result.messages[4].role == "assistant")
+        #expect(result.messages[4].content?.count == 3500)
+        #expect(result.messagesRemoved == 2)
         #expect(result.messagesKept == 1)
     }
 
@@ -284,18 +348,24 @@ struct CompactHistoryTests {
             message("system", chars: 700),      // 200 tokens
             message("user", chars: 700),        // 200
             message("assistant", chars: 700),   // 200
-            message("tool", chars: 700),        // 200
-            message("tool", chars: 700),        // 200
+            toolMessage(700),                   // 200
+            toolMessage(700, callId: "call_2"), // 200
             message("assistant", chars: 700),   // 200
         ]
         // keepBudget 500 keeps [tool, assistant]; the leading tool is stripped
         let result = ContextManager.compactHistory(history, maxTokens: 1000)
 
         #expect(result.compacted)
-        #expect(result.messages.count == 4)
-        #expect(result.messages[3].role == "assistant")
-        #expect(result.messages[3].content == history[5].content)
-        #expect(result.messagesRemoved == 4)
+        // The pass-1 eviction replaced the first old tool result with a
+        // marker; the structural pass then dropped it along with the window's
+        // orphaned tool messages.
+        #expect(result.toolResultsEvicted == 1)
+        #expect(result.messages.count == 5)
+        #expect(result.messages[0].role == "system")
+        #expect(result.messages[1].content == history[1].content)
+        #expect(result.messages[4].role == "assistant")
+        #expect(result.messages[4].content == history[5].content)
+        #expect(result.messagesRemoved == 3)
         #expect(result.messagesKept == 1)
     }
 
@@ -304,26 +374,29 @@ struct CompactHistoryTests {
             message("system", chars: 1050),     // 300 tokens
             message("user", chars: 1050),       // 300
             message("assistant", chars: 1050),  // 300
-            message("tool", chars: 350),        // 100
-            message("tool", chars: 350),        // 100
+            toolMessage(350),                   // 100
+            toolMessage(350, callId: "call_2"), // 100
             message("assistant", chars: 350),   // 100
         ]
         // keepBudget 500 keeps [tool, tool, assistant]; both tools are stripped
         let result = ContextManager.compactHistory(history, maxTokens: 1000)
 
         #expect(result.compacted)
-        #expect(result.messages.count == 4)
-        #expect(result.messages[3].role == "assistant")
-        #expect(result.messages[3].content == history[5].content)
-        #expect(result.messagesRemoved == 4)
+        // The tool results sit inside the keep window, so pass 1 leaves them
+        // alone; the structural pass strips both orphans.
+        #expect(result.toolResultsEvicted == 0)
+        #expect(result.messages.count == 5)
+        #expect(result.messages[0].role == "system")
+        #expect(result.messages[1].content == history[1].content)
+        #expect(result.messages[4].role == "assistant")
+        #expect(result.messages[4].content == history[5].content)
+        #expect(result.messagesRemoved == 3)
         #expect(result.messagesKept == 1)
     }
 
-    @Test func midHistorySystemMessageIsDuplicated() {
-        // Documented edge case: a system message that is not at index 0 is both
-        // prepended and kept in the recent window. With a leading system message
-        // (the normal case) this cannot happen, because reaching index 0 within
-        // the keep budget would mean the history is under the compaction limit.
+    @Test func midHistorySystemMessageIsOnlyKeptViaTheWindow() {
+        // The head block only preserves a *leading* system message. A system
+        // message elsewhere survives only if it lands inside the keep window.
         let history = [
             message("user", chars: 700),        // 200 tokens
             message("assistant", chars: 700),   // 200
@@ -335,12 +408,219 @@ struct CompactHistoryTests {
 
         #expect(result.compacted)
         #expect(result.messages.count == 5)
-        #expect(result.messages[0].role == "system")
+        #expect(result.messages[0].content == history[0].content)
         #expect(result.messages[3].role == "system")
-        // The system message is in the recent window, so it is not counted
-        // twice: the first three messages were dropped.
-        #expect(result.messagesRemoved == 3)
+        // The first user message and the two window messages survived.
+        #expect(result.messagesRemoved == 2)
         #expect(result.messagesKept == 2)
+    }
+}
+
+// MARK: - Tool-result eviction
+
+@Suite("Tool-result eviction")
+struct ToolResultEvictionTests {
+    @Test func evictionAloneAvoidsStructuralCompaction() {
+        let history = [
+            message("system", chars: 700),        // 200 tokens
+            toolMessage(2450),                    // 700
+            toolMessage(2450, callId: "call_2"),  // 700
+            message("assistant", chars: 700),     // 200
+            message("user", chars: 700),          // 200
+        ]
+        // 2000 estimated tokens > the 900-token limit; evicting the two old
+        // tool results brings it under, so no message is dropped.
+        let result = ContextManager.compactHistory(history, maxTokens: 1000)
+
+        #expect(result.compacted)
+        #expect(result.evictionOnly)
+        #expect(result.messagesRemoved == 0)
+        #expect(result.messagesKept == 5)
+        #expect(result.toolResultsEvicted == 2)
+        #expect(result.messages.count == 5)
+        // The call identity survives; only the stale output is replaced.
+        #expect(result.messages[1].content == ContextManager.evictionMarker(for: "read_file"))
+        #expect(result.messages[1].toolCallId == "call_1")
+        #expect(result.messages[1].name == "read_file")
+        #expect(result.messages[2].content == ContextManager.evictionMarker(for: "read_file"))
+        #expect(result.messages[2].toolCallId == "call_2")
+        #expect(result.messages[3].content == history[3].content)
+        #expect(result.messages[4].content == history[4].content)
+        #expect(result.tokensAfter < result.tokensBefore)
+    }
+
+    @Test func toolResultsInsideKeepWindowAreNotEvicted() {
+        let history = [
+            message("system", chars: 700),        // 200 tokens
+            toolMessage(2450),                    // 700
+            message("assistant", chars: 700),     // 200
+            toolMessage(700, callId: "call_2"),   // 200 — inside the keep window
+            message("user", chars: 700),          // 200
+        ]
+        // 1500 estimated tokens > the 900 limit; evicting the one old tool
+        // result is enough, and the window's tool result is left intact.
+        let result = ContextManager.compactHistory(history, maxTokens: 1000)
+
+        #expect(result.compacted)
+        #expect(result.messagesRemoved == 0)
+        #expect(result.toolResultsEvicted == 1)
+        #expect(result.messages[1].content == ContextManager.evictionMarker(for: "read_file"))
+        #expect(result.messages[3].content == history[3].content)
+    }
+
+    @Test func alreadyEvictedToolResultsAreNotCountedAgain() {
+        let history = [
+            message("system", chars: 700),        // 200 tokens
+            toolMessage(2450),                    // 700
+            toolMessage(2450, callId: "call_2"),  // 700
+            message("assistant", chars: 700),     // 200
+            message("user", chars: 700),          // 200
+        ]
+        let first = ContextManager.compactHistory(history, maxTokens: 1000)
+        #expect(first.toolResultsEvicted == 2)
+
+        // A second check that is over the threshold even though the markers
+        // keep the estimate low: the markers must not be "evicted" again.
+        let second = ContextManager.compactHistory(
+            first.messages,
+            maxTokens: 1000,
+            knownTokens: 950
+        )
+        #expect(second.toolResultsEvicted == 0)
+        #expect(second.compacted)
+    }
+
+    @Test func forcedCompactionPrefersEvictionWhenItSuffices() {
+        let history = [
+            message("system", chars: 700),        // 200 tokens
+            toolMessage(2450),                    // 700
+            message("assistant", chars: 700),     // 200
+            message("user", chars: 700),          // 200
+            message("assistant", chars: 700),     // 200
+        ]
+        // 1500 estimated tokens; even a forced compaction stops at the
+        // eviction pass when it is enough to get back under the limit.
+        let result = ContextManager.compactHistory(history, maxTokens: 1000, force: true)
+
+        #expect(result.compacted)
+        #expect(result.evictionOnly)
+        #expect(result.toolResultsEvicted == 1)
+        #expect(result.messagesRemoved == 0)
+        #expect(result.messagesKept == 5)
+    }
+}
+
+// MARK: - Plan re-injection
+
+@Suite("Plan re-injection")
+struct PlanReinjectionTests {
+    private let plan = [
+        PlanEntry(content: "Write the tests", status: PlanEntry.completed),
+        PlanEntry(content: "Fix the bug", status: PlanEntry.inProgress),
+        PlanEntry(content: "Run the suite", status: PlanEntry.pending),
+    ]
+
+    @Test func compactionInjectsTheCurrentPlanAfterTheNoticePair() {
+        let history = [
+            message("system", chars: 350),     // 100 tokens
+            message("user", chars: 1750),      // 500 — the original request
+            message("assistant", chars: 1750), // 500
+            message("user", chars: 1750),      // 500
+            message("assistant", chars: 1750), // 500
+            message("user", chars: 1750),      // 500
+        ]
+        let result = ContextManager.compactHistory(
+            history,
+            maxTokens: 1000,
+            planEntries: plan
+        )
+
+        #expect(result.compacted)
+        // system + first user + notice pair + plan + the recent window
+        #expect(result.messages.count == 6)
+        #expect(result.messages[4].content?.hasPrefix(ContextManager.planMessageHeader) == true)
+        #expect(result.messages[4].content?.contains("- [in_progress] Fix the bug") == true)
+        #expect(result.messages[5].content == history[5].content)
+    }
+
+    @Test func staleRenderedPlanInTheWindowIsReplacedNotDuplicated() {
+        // A history that already carries a rendered plan from an earlier
+        // compaction, inside the new keep window: the current plan replaces
+        // it instead of appearing twice.
+        let history = [
+            message("system", chars: 350),      // 100 tokens
+            message("user", chars: 350),        // 100 — the original request
+            ChatMessage(role: "user", content: ContextManager.compactionNotice),
+            ChatMessage(role: "assistant", content: ContextManager.compactionAcknowledgement),
+            message("assistant", chars: 1750),  // 500
+            message("assistant", chars: 1750),  // 500
+            ContextManager.renderedPlanMessage(
+                [PlanEntry(content: "old task", status: PlanEntry.completed)]
+            ),
+            message("user", chars: 350),        // 100
+        ]
+        let newPlan = [PlanEntry(content: "new task", status: PlanEntry.inProgress)]
+        let result = ContextManager.compactHistory(
+            history,
+            maxTokens: 1000,
+            planEntries: newPlan
+        )
+
+        #expect(result.compacted)
+        let planMessages = result.messages.filter {
+            $0.content?.hasPrefix(ContextManager.planMessageHeader) == true
+        }
+        #expect(planMessages.count == 1)
+        #expect(planMessages[0].content?.contains("new task") == true)
+        #expect(result.messages.allSatisfy { $0.content?.contains("old task") != true })
+    }
+
+    @Test func evictionOnlyDoesNotInjectThePlan() {
+        let history = [
+            message("system", chars: 700),        // 200 tokens
+            toolMessage(2450),                    // 700
+            toolMessage(2450, callId: "call_2"),  // 700
+            message("assistant", chars: 700),     // 200
+            message("user", chars: 700),          // 200
+        ]
+        // Eviction alone is enough here, so no notice pair is inserted and
+        // the plan is left where it is.
+        let result = ContextManager.compactHistory(
+            history,
+            maxTokens: 1000,
+            planEntries: plan
+        )
+
+        #expect(result.evictionOnly)
+        #expect(result.toolResultsEvicted == 2)
+        #expect(
+            result.messages.allSatisfy {
+                $0.content?.hasPrefix(ContextManager.planMessageHeader) != true
+            }
+        )
+    }
+
+    @Test func emptyPlanEntriesInjectNothing() {
+        let history = [
+            message("system", chars: 350),     // 100 tokens
+            message("user", chars: 1750),      // 500
+            message("assistant", chars: 1750), // 500
+            message("user", chars: 1750),      // 500
+            message("assistant", chars: 1750), // 500
+            message("user", chars: 1750),      // 500
+        ]
+        let result = ContextManager.compactHistory(
+            history,
+            maxTokens: 1000,
+            planEntries: []
+        )
+
+        #expect(result.compacted)
+        #expect(
+            result.messages.allSatisfy {
+                $0.content?.hasPrefix(ContextManager.planMessageHeader) != true
+            }
+        )
     }
 }
 

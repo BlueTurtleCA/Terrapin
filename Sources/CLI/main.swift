@@ -55,7 +55,9 @@ let skillCatalog: @Sendable (String) -> SkillCatalog = { cwd in
     )
 }
 
-let toolRegistry = ToolRegistry([WebTools(), clientTools, SkillTools(catalog: skillCatalog)])
+let toolRegistry = ToolRegistry([
+    WebTools(), clientTools, SkillTools(catalog: skillCatalog), PlanTools(store: sessionStore),
+])
 
 let contextWindow: Int
 if let override = config.contextWindowOverride {
@@ -127,6 +129,7 @@ func loadSystemPromptTemplates() -> [ClientKind: String] {
         .xcode: load("system_prompt_xcode"),
         .generic(name: "unknown"): load("system_prompt_generic"),
         .androidstudio: load("system_prompt_androidstudio"),
+        .snail: load("system_prompt_snail"),
     ]
 }
 

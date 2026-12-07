@@ -69,6 +69,8 @@ struct Config: Sendable {
                     return ClientKind.generic(name: "unknown")
                 case "androidstudio", "android-studio", "android_studio":
                     return ClientKind.androidstudio
+                case "snail":
+                    return ClientKind.snail
                 default:
                     return ClientKind.xcode
                 }

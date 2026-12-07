@@ -74,7 +74,7 @@ Terrapin is configured with CLI arguments, which take precedence over environmen
 | `--context-window` | `AI_CONTEXT_WINDOW` | auto-detected | Override the context window size (in tokens). By default it is read from the server's `/v1/models` endpoint. |
 | `--slots` | `AI_SLOTS` | `1` | Number of server-side context slots (llama.cpp `-np` / `n_parallel`). Sessions are pinned to a slot so the KV cache is reused across turns. |
 | `--debug-log` | `AI_DEBUG_LOG` | `false` | Write each request body to `~/.terrapin/logs/NNNN.json` for prefix-stability debugging. |
-| `--default-client` | `AI_DEFAULT_CLIENT` | `xcode` | Client assumed when the connecting ACP client does not identify itself (`xcode`, `androidstudio`, or `generic`). |
+| `--default-client` | `AI_DEFAULT_CLIENT` | `xcode` | Client assumed when the connecting ACP client does not identify itself (`xcode`, `androidstudio`, `snail`, or `generic`). |
 | `--skills-dir` | `AI_SKILLS_DIR` | none | Additional skill directories. The flag is repeatable; the environment variable is colon-separated on macOS/Linux and semicolon-separated on Windows. |
 
 One additional, optional variable:
@@ -128,7 +128,7 @@ Terrapin reads one JSON-RPC message per line from `stdin` and writes JSON-RPC re
 
 ### Client detection
 
-On `initialize`, Terrapin reads the client's `clientInfo` (name/title) to identify the connecting client. Xcode gets the Xcode-specific system prompt and its own MCP toolset (declared in the session's `mcpServers`); Android Studio gets the Android Studio prompt; any other ACP client (VS Code, Zed, ...) gets a generic prompt and the client-agnostic tools (native ACP file tools + web tools). When a client does not identify itself, `--default-client` decides. Regardless of client, any stdio MCP servers the client declares in the session's `mcpServers` parameter are started and their tools registered.
+On `initialize`, Terrapin reads the client's `clientInfo` (name/title) to identify the connecting client. Xcode gets the Xcode-specific system prompt and its own MCP toolset (declared in the session's `mcpServers`); Android Studio gets the Android Studio prompt; Snail gets the Snail (Rust TUI) prompt; any other ACP client (VS Code, Zed, ...) gets a generic prompt and the client-agnostic tools (native ACP file tools + web tools). When a client does not identify itself, `--default-client` decides. Regardless of client, any stdio MCP servers the client declares in the session's `mcpServers` parameter are started and their tools registered.
 
 ## Tools
 
@@ -229,6 +229,7 @@ Terrapin/
     │       ├── system_prompt_xcode.md          # Xcode-specific system prompt template
     │       ├── system_prompt_generic.md        # Generic (non-Xcode) system prompt template
     │       ├── system_prompt_androidstudio.md  # Android Studio (Kotlin/Compose) system prompt template
+    │       ├── system_prompt_snail.md          # Snail (Rust TUI) system prompt template
     │       ├── platform_instructions_mac.md     # macOS platform block for {{PLATFORM_INSTRUCTIONS}}
     │       ├── platform_instructions_windows.md # Windows platform block for {{PLATFORM_INSTRUCTIONS}}
     │       ├── platform_instructions_linux.md   # Linux platform block for {{PLATFORM_INSTRUCTIONS}}

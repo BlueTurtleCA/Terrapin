@@ -15,6 +15,8 @@ public enum ClientKind: Sendable, Hashable {
     case xcode
     /// Android Studio, which drives sessions in Android/Gradle projects.
     case androidstudio
+    /// Snail, the Rust TUI ACP client.
+    case snail
     /// Any other ACP client (VS Code, Zed, JetBrains, ...).
     case generic(name: String)
 
@@ -50,6 +52,12 @@ public enum ClientKind: Sendable, Hashable {
 
         if identity.contains("android") {
             return .androidstudio
+        }
+
+        // Snail runs everywhere (its CI covers macOS, Linux, and Windows),
+        // so its check is not platform-gated.
+        if identity.contains("snail") {
+            return .snail
         }
 
         let trimmedName = name.trimmingCharacters(in: .whitespaces)

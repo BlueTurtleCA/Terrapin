@@ -29,6 +29,15 @@ struct ClientKindTests {
         #expect(kind == .androidstudio)
     }
 
+    @Test("clientInfo naming Snail selects the snail client")
+    func snailName() {
+        let kind = ClientKind.detect(
+            clientInfo: ["name": "snail", "title": "Snail"],
+            environment: [:]
+        )
+        #expect(kind == .snail)
+    }
+
     @Test("xcode detection takes precedence over android")
     func xcodePrecedence() {
         // Xcode never runs on Windows, so detection skips the Xcode checks

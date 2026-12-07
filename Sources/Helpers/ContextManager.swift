@@ -15,6 +15,16 @@ public struct ContextManager {
     /// render as a small grid of tiles (typically around a thousand tokens).
     public static let imageTokenEstimate = 1200
 
+    /// The user message that opens a compaction notice pair. Kept as a
+    /// constant so later compactions can locate prior notices and place the
+    /// new one after them.
+    public static let compactionNotice =
+        "System Note: Older conversation turns were compacted to stay within the context window limit."
+
+    /// The assistant reply that closes a compaction notice pair.
+    public static let compactionAcknowledgement =
+        "Understood. I will continue focusing on your latest commands using the existing workspace state."
+
     /// Estimates token count for a message list (approx. 1 token = 3.5
     /// characters for text, plus a fixed cost per attached image).
     public static func estimateTokenCount(_ history: [ChatMessage]) -> Int {
@@ -50,6 +60,13 @@ public struct ContextManager {
         public let tokensBefore: Int
         /// Estimated token count of the history after compaction.
         public let tokensAfter: Int
+        /// Number of tool results whose content was replaced by an eviction
+        /// marker. Their messages stay in the history; only the (stale)
+        /// output text is dropped.
+        public let toolResultsEvicted: Int
+        /// True when this result came from tool-result eviction alone: no
+        /// messages were dropped and no notice pair was inserted.
+        public let evictionOnly: Bool
     }
 
     /// Safely truncates middle messages when token limit is approached.
@@ -57,12 +74,26 @@ public struct ContextManager {
     /// `history` (server-measured occupancy plus estimated additions since);
     /// when provided it replaces the character-based estimate for the
     /// threshold decision.
+    ///
+    /// Compaction runs in two passes. The first replaces the content of old
+    /// tool results (outside the recent keep window) with an eviction marker,
+    /// which usually brings the history back under the limit without dropping
+    /// any message. Only when that is not enough does the second pass remove
+    /// middle messages, keeping a head block — the system message, the first
+    /// user message (the original request), and any compaction notices that
+    /// directly follow it — so the reason for the conversation survives.
+    /// `planEntries` is the session's current working plan (from the
+    /// `update_plan` tool): when provided, it is re-inserted after the
+    /// compaction notice so the model keeps working from it, replacing any
+    /// stale rendered copy in the recent window.
     public static func compactHistory(
         _ history: [ChatMessage],
         maxTokens: Int = 16384,  // Set to your model's context size (e.g. 8192, 16384, 32768)
         targetBudgetRatio: Double = 0.90,  // Compact when usage exceeds 90% of max context
+        evictionTargetRatio: Double = 0.60,  // Evict tool results until under 60% of max context
         force: Bool = false,  // Bypass the token threshold (manual /compact)
-        knownTokens: Int? = nil
+        knownTokens: Int? = nil,
+        planEntries: [PlanEntry]? = nil
     ) -> CompactionResult {
         let currentTokens = knownTokens ?? estimateTokenCount(history)
         let tokenLimit = Int(Double(maxTokens) * targetBudgetRatio)
@@ -77,73 +108,183 @@ public struct ContextManager {
                 messagesRemoved: 0,
                 messagesKept: history.count,
                 tokensBefore: currentTokens,
-                tokensAfter: currentTokens
+                tokensAfter: currentTokens,
+                toolResultsEvicted: 0,
+                evictionOnly: false
             )
         }
 
-        let systemMessage = history.first { $0.role == "system" }
-        var compacted: [ChatMessage] = []
-
-        if let systemMessage {
-            compacted.append(systemMessage)
-        }
-
-        // Add a compaction notice marker
-        compacted.append(
-            ChatMessage(
-                role: "user",
-                content:
-                    "System Note: Older conversation turns were compacted to stay within the context window limit."
-            )
-        )
-        compacted.append(
-            ChatMessage(
-                role: "assistant",
-                content:
-                    "Understood. I will continue focusing on your latest commands using the existing workspace state."
-            )
-        )
-
-        // Keep the most recent messages that fit within a token budget, so a
-        // single huge tool result can't blow the window and small turns keep
-        // more context than a fixed message count would allow.
-        let keepBudget = Int(Double(maxTokens) * 0.50)
-        var recentMessages: [ChatMessage] = []
-        var usedTokens = 0
-        for message in history.reversed() {
-            let messageTokens = estimateTokenCount([message])
-            if !recentMessages.isEmpty, usedTokens + messageTokens > keepBudget {
-                break
+        // Pass 1: evict old tool results. Tool output is the cheapest context
+        // to sacrifice — the workspace on disk still holds the answer — and
+        // evicting it usually avoids dropping conversation turns entirely.
+        // Results inside the recent keep window are left alone: that window
+        // is kept verbatim, so evicting there would be pure loss.
+        let evictionTarget = Int(Double(maxTokens) * evictionTargetRatio)
+        let keepStart = recentWindowStart(in: history, maxTokens: maxTokens)
+        var working = history
+        var evictedCount = 0
+        var evictedTokens = 0
+        var bestTokens = currentTokens
+        var index = 0
+        while index < keepStart, bestTokens > evictionTarget {
+            let message = working[index]
+            if message.role == "tool",
+                message.content != nil,
+                !isEvictedToolResult(message)
+            {
+                var evicted = message
+                let before = estimateTokenCount([message])
+                evicted.content = evictionMarker(for: message.name)
+                evicted.images = nil
+                let after = estimateTokenCount([evicted])
+                working[index] = evicted
+                evictedTokens += before - after
+                bestTokens -= before - after
+                evictedCount += 1
             }
-            recentMessages.insert(message, at: 0)
-            usedTokens += messageTokens
+            index += 1
         }
 
-        // Ensure we don't start recent history with an orphaned tool response
-        while let first = recentMessages.first, first.role == "tool" {
-            recentMessages.removeFirst()
+        // Eviction alone was enough: keep the whole conversation, markers and
+        // all, and stop before the destructive pass. A forced compaction with
+        // nothing to evict still falls through to the structural pass, so
+        // /compact on a small history keeps its existing behavior.
+        guard bestTokens > tokenLimit || (force && evictedCount == 0) else {
+            return CompactionResult(
+                messages: working,
+                compacted: evictedCount > 0,
+                messagesRemoved: 0,
+                messagesKept: working.count,
+                tokensBefore: currentTokens,
+                tokensAfter: currentTokens - evictedTokens,
+                toolResultsEvicted: evictedCount,
+                evictionOnly: true
+            )
         }
 
+        // Pass 2: structural compaction. Build the head block: the leading
+        // system message (if any), the first user message that is not itself
+        // a compaction notice (the original request), and any compaction
+        // notice messages that directly follow it, so prior notices stay in
+        // place and the new one is inserted after the last one.
+        var head: [ChatMessage] = []
+        var headIndices: Set<Int> = []
+        var headIndex = 0
+        if working.first?.role == "system" {
+            head.append(working[0])
+            headIndices.insert(0)
+            headIndex = 1
+        }
+        if let firstUser = working[headIndex...].firstIndex(
+            where: { $0.role == "user" && $0.content != compactionNotice }
+        ) {
+            head.append(working[firstUser])
+            headIndices.insert(firstUser)
+            headIndex = firstUser + 1
+            while headIndex < working.count, isCompactionNotice(working[headIndex]) {
+                head.append(working[headIndex])
+                headIndices.insert(headIndex)
+                headIndex += 1
+            }
+        }
+
+        // The recent window: the newest messages that fit the keep budget,
+        // with orphaned tool responses stripped so no tool message leads
+        // without its call. Messages already kept in the head block are not
+        // duplicated into the window.
+        let windowStart = recentWindowStart(in: working, maxTokens: maxTokens)
+        var recent: [(index: Int, message: ChatMessage)] = Array(
+            working[windowStart...].enumerated()
+        ).map { (windowStart + $0.offset, $0.element) }
+        while let first = recent.first, first.message.role == "tool" {
+            recent.removeFirst()
+        }
+        // A stale rendered plan in the window is replaced by the current one
+        // below, not kept alongside it.
+        let plan = planEntries?.isEmpty == false ? planEntries : nil
+        let recentMessages = recent
+            .filter { !headIndices.contains($0.index) }
+            .filter { plan == nil || !isRenderedPlan($0.message) }
+            .map { $0.message }
+
+        var compacted = head
+        compacted.append(ChatMessage(role: "user", content: compactionNotice))
+        compacted.append(ChatMessage(role: "assistant", content: compactionAcknowledgement))
+        if let plan {
+            compacted.append(renderedPlanMessage(plan))
+        }
         compacted.append(contentsOf: recentMessages)
 
         // Count the original messages that survived: the recent window, plus
-        // the system message when it was prepended rather than kept in the
-        // window (a mid-history system message can be in both).
-        var retained = recentMessages.count
-        if systemMessage != nil,
-            !recentMessages.contains(where: { $0.role == "system" })
-        {
-            retained += 1
-        }
+        // the head block (disjoint from the window by construction).
+        let retained = recentMessages.count + head.count
 
         return CompactionResult(
             messages: compacted,
             compacted: true,
-            messagesRemoved: history.count - retained,
+            messagesRemoved: working.count - retained,
             messagesKept: recentMessages.count,
             tokensBefore: currentTokens,
-            tokensAfter: estimateTokenCount(compacted)
+            tokensAfter: estimateTokenCount(compacted),
+            toolResultsEvicted: evictedCount,
+            evictionOnly: false
         )
+    }
+
+    /// The index at which the recent keep window starts: the newest messages
+    /// that fit within 50% of `maxTokens`, the last message always included
+    /// even when it alone exceeds the budget.
+    private static func recentWindowStart(in history: [ChatMessage], maxTokens: Int) -> Int {
+        let keepBudget = Int(Double(maxTokens) * 0.50)
+        var usedTokens = 0
+        var index = history.count - 1
+        while index >= 0 {
+            let messageTokens = estimateTokenCount([history[index]])
+            if index != history.count - 1, usedTokens + messageTokens > keepBudget {
+                break
+            }
+            usedTokens += messageTokens
+            index -= 1
+        }
+        return index + 1
+    }
+
+    /// True for either half of a compaction notice pair, used to locate
+    /// prior notices when rebuilding the head block.
+    private static func isCompactionNotice(_ message: ChatMessage) -> Bool {
+        (message.role == "user" && message.content == compactionNotice)
+            || (message.role == "assistant" && message.content == compactionAcknowledgement)
+    }
+
+    /// The replacement content for an evicted tool result. The tool's name
+    /// stays in the message's `name` field and its call stays in the
+    /// assistant message, so the model still knows that the tool ran.
+    static func evictionMarker(for name: String?) -> String {
+        "[Tool output\(name.map { " for \($0)" } ?? "") evicted from context; re-run the tool or read the file if you need the result.]"
+    }
+
+    /// True when a tool message's content is already an eviction marker, so
+    /// repeated compaction passes don't "evict" it again.
+    private static func isEvictedToolResult(_ message: ChatMessage) -> Bool {
+        message.content == evictionMarker(for: message.name)
+    }
+
+    /// The header of the re-injected plan message. A user message carrying
+    /// this header is a rendered plan from an earlier compaction.
+    static let planMessageHeader = "Current plan (maintained with the update_plan tool):"
+
+    /// Renders the session's current plan as the message compaction inserts
+    /// after the notice pair, so the model keeps working from it.
+    static func renderedPlanMessage(_ entries: [PlanEntry]) -> ChatMessage {
+        let lines = entries.map { "- [\($0.status)] \($0.content)" }
+        return ChatMessage(
+            role: "user",
+            content: planMessageHeader + "\n" + lines.joined(separator: "\n")
+        )
+    }
+
+    private static func isRenderedPlan(_ message: ChatMessage) -> Bool {
+        message.role == "user" && message.content?.hasPrefix(planMessageHeader) == true
     }
 
     /// What the AI server reports about the loaded model (from its
