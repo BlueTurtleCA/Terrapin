@@ -118,6 +118,8 @@ final class ACPServer: Sendable {
             await handleDeleteSession(json: json, hasId: hasId, reqId: reqId)
         case "session/cancel":
             await handleCancel(json: json)
+        case "_session/steering":
+            await handleSteering(json: json, hasId: hasId, reqId: reqId)
         default:
             if hasId, let reqId {
                 sendJSON([
@@ -170,6 +172,10 @@ final class ACPServer: Sendable {
             "id": reqId.value,
             "result": [
                 "protocolVersion": 1,
+                // Top-level _meta is where the steering extension advertises
+                // support. Idle steering is always host-owned here: an idle
+                // _session/steering answers promptRequired, never startedNewTurn.
+                "_meta": ["steering": ["supported": true]],
                 "agentCapabilities": [
                     "loadSession": true,
                     // Per the ACP spec, session capability markers must be
@@ -429,6 +435,7 @@ final class ACPServer: Sendable {
                 supportsCompaction: self.supportsCompaction,
                 tools: tools,
                 sessionTools: sessionClients,
+                steerInbox: box.steer,
                 onChunk: { text in
                     self.sendChunk(sessionId: sessionId, text: text)
                 },
@@ -439,6 +446,21 @@ final class ACPServer: Sendable {
                     self.sendJSON(json)
                 }
             )
+
+            // Close the steer box under the task lock so a racing
+            // _session/steering either landed before the close (injected;
+            // drained in the loop or below) or sees it closed
+            // (promptRequired). Nothing is lost either way.
+            self.taskLock.withLock { box.steer.close() }
+
+            // A steer that raced with turn end: queued before the close but
+            // after the loop's last drain. Append it to the saved history so
+            // the next turn sees it (the client was told "injected").
+            if let late = box.steer.drain(),
+                var history = await self.sessionStore.history(for: sessionId) {
+                history.append(ChatMessage(role: "user", content: late))
+                await self.sessionStore.saveHistory(history, for: sessionId)
+            }
 
             // Complete the ACP prompt request. Per the ACP spec, a turn
             // stopped by session/cancel reports "cancelled" here; the
@@ -460,6 +482,43 @@ final class ACPServer: Sendable {
             // A new prompt supersedes any in-flight turn for this session.
             promptTasks[sessionId]?.task?.cancel()
             promptTasks[sessionId] = box
+        }
+    }
+
+    /// Handles the _session/steering request: injects the message into the
+    /// session's running turn, or reports that no turn is running so the client
+    /// can re-send it as an ordinary session/prompt.
+    private func handleSteering(json: [String: Any], hasId: Bool, reqId: RPCID?) async {
+        guard hasId, let reqId else { return }
+        let params = json["params"] as? [String: Any]
+        let sessionId = params?["sessionId"] as? String ?? ""
+        // Same shapes as session/prompt: plain string or ContentBlock[].
+        let text = Self.sanitizeXcodePrompt(Self.extractParam(params, key: "prompt"))
+
+        guard !sessionId.isEmpty else {
+            sendError(reqId: reqId, code: -32602, message: "Missing sessionId")
+            return
+        }
+        guard !text.isEmpty else {
+            sendError(reqId: reqId, code: -32602, message: "Missing prompt")
+            return
+        }
+
+        let box = taskLock.withLock { promptTasks[sessionId]?.steer }
+        if let box, box.steer(text) {
+            sendJSON([
+                "jsonrpc": "2.0",
+                "id": reqId.value,
+                "result": ["outcome": "injected"],
+            ])
+        } else {
+            // No running turn (or it ended microseconds ago): the message was
+            // NOT consumed; the client owns delivery.
+            sendJSON([
+                "jsonrpc": "2.0",
+                "id": reqId.value,
+                "result": ["outcome": "promptRequired", "reason": "noRunningTurn"],
+            ])
         }
     }
 
@@ -597,6 +656,7 @@ final class ACPServer: Sendable {
 /// and only read under ACPServer's taskLock.
 private final class PromptTaskBox: @unchecked Sendable {
     var task: Task<Void, Never>?
+    let steer = SteerBox()
 }
 
 /// Wraps a JSON-RPC request id, preserving its original JSON type so the

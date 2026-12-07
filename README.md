@@ -42,6 +42,8 @@ The Xcode tools are not hard-coded. Xcode declares its own MCP server in the ses
 
 The same applies to any ACP client that declares its own MCP servers. If `session/new` or `session/load` carries an `mcpServers` list (Android Studio sends one — an `nc` pipe into the IDE's "ide-tools" server), Terrapin spawns each stdio server, runs the MCP handshake, and registers the tools the server advertises, filtered by the connected client's policy. The servers are torn down when the session is deleted.
 
+**Platform networking.** On Windows, all HTTP goes through a small async WinHTTP transport (`Sources/CTerrapinWinHTTP`) — a workaround for a swift-corelibs-foundation bug in which uploads over ~64 KB stall forever (issue #5532). macOS and Linux use URLSession as before, and there is no user-visible behavior difference.
+
 ## Requirements
 
 - macOS 15 or later, or Windows
@@ -80,6 +82,20 @@ One additional, optional variable:
 | Variable | Description |
 | --- | --- |
 | `TAVILY_API_KEY` | If set, `web_search` uses the Tavily API; otherwise it falls back to DuckDuckGo. |
+
+## Diagnostics
+
+Every request to the AI server is logged to stderr (and to Xcode/Android Studio's console or agent log output) as one line per phase:
+
+- `LLM request -> POST ...` — the request: URL, model, slot, body size, message/tool counts.
+- `LLM response head: HTTP <status> (…s)` — the response head arrived, with elapsed time.
+- `LLM error response: HTTP <status> …` + `LLM error response body: …` — non-2xx responses, with the body (capped at 2,000 characters).
+- `LLM error chunk: …` — a server-reported error inside the SSE stream (e.g. an `{"error":{"code":"request_timeout"}}` chunk), surfaced verbatim as `⚠️ AI server error: …` in the conversation.
+- `LLM stream interrupted: …` — the body dropped mid-stream, with the exact `URLError` code.
+- `LLM idle watchdog fired: …` — no bytes for 300 seconds.
+- `LLM turn complete: …` / `LLM turn failed: …` — per-turn timing and outcome.
+
+`--debug-log` additionally writes the exact request bodies to `~/.terrapin/logs/NNNN.json` for prefix-stability debugging.
 
 ## Usage
 
@@ -217,11 +233,18 @@ Terrapin/
     │       ├── platform_instructions_windows.md # Windows platform block for {{PLATFORM_INSTRUCTIONS}}
     │       ├── platform_instructions_linux.md   # Linux platform block for {{PLATFORM_INSTRUCTIONS}}
     │       └── skills/                  # Bundled skills (one <name>.md per skill)
+    ├── CTerrapinWinHTTP/               # Windows HTTP transport (async WinHTTP C shim)
+    │   ├── include/terrapin_winhttp.h  # Contract: callbacks, lifetime, error codes
+    │   └── terrapin_winhttp.c          # Implementation
     ├── Enums/
     │   └── MCPError.swift
     ├── Helpers/
     │   ├── ContextManager.swift         # Context-window detection + history compaction
-    │   └── SkillCatalog.swift           # Skill discovery + SKILL.md frontmatter parsing
+    │   ├── HTTP.swift                   # Shared HTTP helper (HTTP.send; per-platform transports)
+    │   ├── NetworkMonitor.swift         # Connectivity monitoring
+    │   ├── SkillCatalog.swift           # Skill discovery + SKILL.md frontmatter parsing
+    │   ├── StreamingBody.swift          # Transport-agnostic chunk queue + head waiter
+    │   └── WinHTTPTransport.swift       # WinHTTP bridge (Windows transport behind HTTP.send)
     ├── Logger/
     │   ├── Loggable.swift               # Logging protocol
     │   ├── OSLogger.swift               # os.Logger implementation

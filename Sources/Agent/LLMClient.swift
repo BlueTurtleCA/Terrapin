@@ -6,6 +6,9 @@
 //
 
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import Stores
 
 /// Token usage the server reports for one completion (the `usage` object of
@@ -57,6 +60,9 @@ public struct LLMResponse: Sendable {
 
 public enum LLMError: Error {
     case httpStatus(Int, body: String)
+    /// The server reported an error inside the SSE stream (an `{"error": {...}}`
+    /// chunk). Carries the server's own message so it can be surfaced verbatim.
+    case serverError(message: String)
     case badResponse
     case streamInterrupted
 
@@ -64,12 +70,26 @@ public enum LLMError: Error {
         switch self {
         case .httpStatus(let code, let body):
             return "AI server returned HTTP \(code): \(body)"
+        case .serverError(let message):
+            return "AI server error: \(message)"
         case .badResponse:
             return "Failed to parse response from AI server."
         case .streamInterrupted:
             return "Connection to AI server dropped mid-response."
         }
     }
+}
+
+/// Renders any error into a one-line string carrying the code/domain when
+/// available (URLError and NSError both carry one), so logs and user-visible
+/// messages show the exact reason instead of a bare "The operation couldn't
+/// be completed".
+func describeError(_ error: Error) -> String {
+    let nsError = error as NSError
+    if nsError.domain == URLError.errorDomain {
+        return "URLError(code=\(nsError.code)): \(nsError.localizedDescription)"
+    }
+    return "\(nsError.domain) error \(nsError.code): \(nsError.localizedDescription)"
 }
 
 /// Abstraction over a chat-completions backend (mlx server, llama.cpp, LM Studio, ...).

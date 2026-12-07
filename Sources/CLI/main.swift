@@ -81,7 +81,8 @@ let agent = Agent(
     llmClient: OpenAICompatibleClient(
         endpoint: config.chatCompletionsURL,
         model: config.model,
-        debugLog: config.debugLog
+        debugLog: config.debugLog,
+        logger: logger
     ),
     toolRegistry: toolRegistry,
     sessionStore: sessionStore,

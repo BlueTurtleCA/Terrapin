@@ -35,6 +35,7 @@ extension ACPClientTools {
             status: "in_progress",
             kind: "read",
             locations: [["path": path]],
+            rawInput: args,
             sendJSON: sendJSON
         )
         
@@ -237,6 +238,7 @@ extension ACPClientTools {
             kind: "edit",
             locations: [["path": path]],
             content: oldText.map { Self.diffContent(path: path, oldText: $0, newText: content) },
+            rawInput: args,
             sendJSON: sendJSON
         )
         
@@ -343,12 +345,13 @@ extension ACPClientTools {
         Self.sendToolCall(
             sessionId: sessionId,
             callId: callId,
-            name: "write_file",
+            name: "edit_file",
             title: "Writing \(fileName)",
             status: "in_progress",
             kind: "edit",
             locations: [["path": path]],
             content: Self.diffContent(path: path, oldText: currentText, newText: updatedText),
+            rawInput: args,
             sendJSON: sendJSON
         )
         
@@ -413,6 +416,7 @@ extension ACPClientTools {
                 ["path": path],
                 ["path": newPath]
             ],
+            rawInput: args,
             sendJSON: sendJSON
         )
         
@@ -505,6 +509,7 @@ extension ACPClientTools {
             status: "in_progress",
             kind: "edit",
             locations: [["path": path]],
+            rawInput: args,
             sendJSON: sendJSON
         )
         
@@ -551,6 +556,7 @@ extension ACPClientTools {
             status: "in_progress",
             kind: "read",
             locations: [["path": path]],
+            rawInput: args,
             sendJSON: sendJSON
         )
         

@@ -294,6 +294,7 @@ struct AgentHarness {
         client: ClientKind = .xcode,
         supportsCompaction: Bool = false,
         tools: [ToolDefinition] = [],
+        steerInbox: SteerBox? = nil,
         recorder: Recorder
     ) async {
         await agent.run(
@@ -303,6 +304,7 @@ struct AgentHarness {
             client: client,
             supportsCompaction: supportsCompaction,
             tools: tools,
+            steerInbox: steerInbox,
             onChunk: recorder.chunk,
             onThought: recorder.thought,
             onSendJSON: recorder.json

@@ -70,6 +70,9 @@ public struct Agent: Sendable {
         /// Android Studio "ide-tools" bridge), layered onto the base
         /// registry for this turn only.
         sessionTools: [any ToolProvider] = [],
+        /// Mailbox for `_session/steering` messages; `nil` when the client did
+        /// not (or cannot) steer. Drained at each round boundary.
+        steerInbox: SteerBox? = nil,
         onChunk: @escaping @Sendable (String) -> Void,
         onThought: @escaping @Sendable (String) -> Void,
         onSendJSON: @escaping @Sendable ([String: Any]) -> Void
@@ -139,6 +142,19 @@ public struct Agent: Sendable {
 
         history.append(ChatMessage(role: "user", content: prompt))
 
+        // Give the client an immediate context reading (best known
+        // occupancy) so context meters show usage before the server's first
+        // token report arrives.
+        sendUsageUpdate(
+            used: Self.bestKnownTokens(
+                base: actualBaseTokens,
+                baseCount: actualBaseCount,
+                history: history
+            ),
+            sessionId: sessionId,
+            onSendJSON: onSendJSON
+        )
+
         // Pin this session to a stable server slot so the backend (llama.cpp)
         // can reuse its KV cache across turns and only process the delta.
         let slotId = Self.slotId(for: sessionId, count: slotCount)
@@ -157,6 +173,15 @@ public struct Agent: Sendable {
             if Task.isCancelled { break }
 
             currentTurn += 1
+
+            // Deliver messages that arrived via _session/steering since the last
+            // model call. Round boundary only: a user message must never split a
+            // tool_call from its tool result (the OpenAI-compatible history format
+            // requires every tool_call to be answered before new content).
+            if let steered = steerInbox?.drain() {
+                history.append(ChatMessage(role: "user", content: steered))
+                logger.debug("Injected steered message into session \(sessionId)")
+            }
 
             // Compact history if approaching context window limit, and tell
             // the client when it happens (it is otherwise invisible). When
@@ -211,8 +236,14 @@ public struct Agent: Sendable {
                 // session/cancel arrived mid-stream; stop quietly.
                 break
             } catch LLMError.httpStatus(let code, let body) {
-                logger.debug("AI Server \(code) Error Response: \(body)")
-                onChunk("⚠️ Error connecting to local AI server.")
+                let snippet = Self.snippet(body)
+                logger.debug("AI Server \(code) error response: \(snippet)")
+                let detail = snippet.isEmpty ? "HTTP \(code) (empty body)" : "HTTP \(code): \(snippet)"
+                onChunk("⚠️ Error connecting to local AI server. (\(detail))")
+                break
+            } catch LLMError.serverError(let message) {
+                logger.debug("AI Server error chunk: \(message)")
+                onChunk("⚠️ AI server error: \(message)")
                 break
             } catch LLMError.streamInterrupted {
                 onChunk("⚠️ Connection to AI server dropped mid-response.")
@@ -221,7 +252,8 @@ public struct Agent: Sendable {
                 onChunk("⚠️ Failed to parse response from AI server.")
                 break
             } catch {
-                onChunk("⚠️ Error during agent turn: \(error.localizedDescription)")
+                logger.debug("Agent turn failed: \(describeError(error))")
+                onChunk("⚠️ Error during agent turn: \(describeError(error))")
                 break
             }
 
@@ -231,6 +263,13 @@ public struct Agent: Sendable {
             if let usage = response.usage {
                 actualBaseTokens = usage.totalContextTokens
                 actualBaseCount = history.count
+                // The server just measured the context: report the exact
+                // occupancy to the client.
+                sendUsageUpdate(
+                    used: usage.totalContextTokens,
+                    sessionId: sessionId,
+                    onSendJSON: onSendJSON
+                )
             }
 
             // Check if model emitted tool calls
@@ -317,6 +356,18 @@ public struct Agent: Sendable {
                         ]
                     ]
                 ])
+
+                // The tool results grew the context; refresh the client's
+                // reading with the best current estimate.
+                sendUsageUpdate(
+                    used: Self.bestKnownTokens(
+                        base: actualBaseTokens,
+                        baseCount: actualBaseCount,
+                        history: history
+                    ),
+                    sessionId: sessionId,
+                    onSendJSON: onSendJSON
+                )
 
                 // Loop back to send tool results to the AI server
                 continue
@@ -417,6 +468,18 @@ public struct Agent: Sendable {
         ])
     }
 
+    /// One-line, length-capped rendering of an error body for user-visible
+    /// messages (the full body is logged via `logger.debug`).
+    private static func snippet(_ body: String, limit: Int = 200) -> String {
+        let flat = body
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard flat.count > limit else { return flat }
+        return String(flat.prefix(limit)) + "..."
+    }
+
     /// Formats a token count for user display (e.g. 61204 -> "61.2k").
     private static func formatTokens(_ tokens: Int) -> String {
         guard tokens >= 1000 else { return "\(tokens)" }
@@ -432,6 +495,37 @@ public struct Agent: Sendable {
             ? ContextManager.estimateTokenCount(Array(history[baseCount...]))
             : 0
         return base + delta
+    }
+
+    /// Best-known context occupancy for `history`: the server-measured base
+    /// plus a character estimate of what was appended since it, falling back
+    /// to estimating the whole history when no server measurement exists yet.
+    private static func bestKnownTokens(base: Int?, baseCount: Int, history: [ChatMessage]) -> Int {
+        base.map { knownTokens(base: $0, baseCount: baseCount, history: history) }
+            ?? ContextManager.estimateTokenCount(history)
+    }
+
+    /// Emits a `usage_update` session/update so clients can keep their
+    /// context meters current (the stabilized ACP notification; it requires
+    /// no client capability). Skipped when the context window is unknown.
+    private func sendUsageUpdate(
+        used: Int,
+        sessionId: String,
+        onSendJSON: @escaping @Sendable ([String: Any]) -> Void
+    ) {
+        guard contextWindow > 0 else { return }
+        onSendJSON([
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": [
+                "sessionId": sessionId,
+                "update": [
+                    "sessionUpdate": "usage_update",
+                    "used": used,
+                    "size": contextWindow,
+                ],
+            ],
+        ])
     }
 
     // MARK: - Manual Compaction

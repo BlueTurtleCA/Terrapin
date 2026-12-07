@@ -25,6 +25,11 @@ struct LLMErrorTests {
         #expect(LLMError.badResponse.errorDescription == "Failed to parse response from AI server.")
     }
 
+    @Test("serverError")
+    func serverErrorDescription() {
+        #expect(LLMError.serverError(message: "request timeout [request_timeout]").errorDescription == "AI server error: request timeout [request_timeout]")
+    }
+
     @Test("streamInterrupted")
     func streamInterruptedDescription() {
         #expect(LLMError.streamInterrupted.errorDescription == "Connection to AI server dropped mid-response.")

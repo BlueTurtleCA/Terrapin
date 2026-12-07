@@ -162,7 +162,10 @@ struct CompactCommandTests {
         await harness.run(prompt: "new prompt", supportsCompaction: true, recorder: recorder)
 
         #expect(recorder.updates("compaction_update").count == 1)
-        #expect(recorder.updates("usage_update").count == 1)
+        // The turn-start reading plus the post-compaction update.
+        let usages = recorder.updates("usage_update")
+        #expect(usages.count == 2)
+        #expect(usages.allSatisfy { $0["size"] as? Int == 1000 })
 
         // The model sees the compaction notice pair, not the old history.
         let firstCall = harness.llm.calls[0].messages

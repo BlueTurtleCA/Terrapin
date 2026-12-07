@@ -12,13 +12,20 @@
 // - Apple platforms (macOS) stream: the response head is received as soon
 //   as it arrives and the body is delivered chunk-by-chunk for the life of
 //   the stream (URLSession.bytes(for:)).
-// - Windows and Linux stream too: a delegated URLSession delivers the head
-//   via the legacy `urlSession(_:dataTask:didReceive:completionHandler:)`
-//   callback and body chunks via `urlSession(_:dataTask:didReceive:)` —
-//   partial bytes arrive as libcurl reads them. The per-call configuration
-//   carries no shared cache (every call gets a fresh session), the framework's
-//   60 second default timeout is lifted, and any liveness bound stays with
-//   the caller (see StreamingBody.swift for the platform-specific notes).
+// - Windows streams through an asynchronous WinHTTP shim
+//   (WinHTTPTransport.swift): head and body chunks arrive through the same
+//   feed/waiter machinery as Linux. This is a workaround for the
+//   swift-corelibs-foundation upload stall (issue #5532 — uploads whose
+//   headers plus body exceed one ~64 KB socket send-buffer fill stall
+//   forever on Windows), so every request on Windows goes through WinHTTP.
+// - Linux streams through a delegated URLSession: the head is received as
+//   soon as it arrives via the legacy
+//   `urlSession(_:dataTask:didReceive:completionHandler:)` callback and body
+//   chunks via `urlSession(_:dataTask:didReceive:)` — partial bytes arrive
+//   as libcurl reads them. The per-call configuration carries no shared
+//   cache (every call gets a fresh session), the framework's 60 second
+//   default timeout is lifted, and any liveness bound stays with the caller
+//   (see StreamingBody.swift for the platform-specific notes).
 //
 // In both cases the returned `HTTPBody` is a fresh, independently positioned
 // async sequence of body chunks, so callers need no platform branch.
@@ -251,9 +258,11 @@ public enum HTTP {
 
     /// Sends a pre-built request. `session` may carry a dedicated session
     /// (no shared cache); the default is a shared session on Apple platforms.
-    /// On Windows/Linux a session is always created fresh per call — the
-    /// dedicated sessions handed in by callers carry no delegate, and a fresh
-    /// ephemeral session preserves the "no shared cache" intent exactly.
+    /// On Windows the request goes through the WinHTTP shim and `session` is
+    /// unused (the parameter stays so callers need no platform branch). On
+    /// Linux a session is always created fresh per call — the dedicated
+    /// sessions handed in by callers carry no delegate, and a fresh ephemeral
+    /// session preserves the "no shared cache" intent exactly.
     public static func send(
         request: URLRequest,
         timeout: TimeInterval = 15,
@@ -292,13 +301,18 @@ public enum HTTP {
             throw error
         }
         #else
+        #if os(Windows)
+        return try await sendWinHTTP(request: request, timeout: timeout)
+        #else
         return try await sendStreaming(request: request, timeout: timeout, session: session)
+        #endif
         #endif
     }
 
-    #if !canImport(Darwin)
-    /// Sends one request on Windows/Linux through a delegate-fed streaming
-    /// body. The `timeout` bounds connect + response head — same contract as
+    #if !canImport(Darwin) && !os(Windows)
+    /// Sends one request on Linux through a delegate-fed streaming body
+    /// (Windows goes through the WinHTTP shim in WinHTTPTransport.swift).
+    /// The `timeout` bounds connect + response head — same contract as
     /// the Darwin path — and the body is never cut by it.
     private static func sendStreaming(
         request: URLRequest,
@@ -398,7 +412,11 @@ public enum HTTP {
     }
     #endif
 
-    private static func makeResponse(
+    /// Builds the public ``HTTPResponse`` from a URL response and a body.
+    /// Internal (not private) so the WinHTTP transport in
+    /// WinHTTPTransport.swift can reuse it; the head waiter hands it a
+    /// plain `URLResponse` that this narrows to `HTTPURLResponse`.
+    static func makeResponse(
         httpResponse: URLResponse,
         body: HTTPBody
     ) -> HTTPResponse {

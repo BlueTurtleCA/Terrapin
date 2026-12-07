@@ -26,7 +26,7 @@ extension ACPClientTools {
         let isRegex = args["isRegex"] as? Bool ?? true
         
             
-        let (matches, _, commandString) = await runStandardGrep(
+        let (matches, locations, commandString) = await runStandardGrep(
             query: query,
             cwd: cwd,
             pathPattern: pathPattern,
@@ -42,6 +42,8 @@ extension ACPClientTools {
             name: "grep_file",
             title: commandString,
             status: "in_progress",
+            kind: "search",
+            rawInput: args,
             sendJSON: sendJSON
         )
         
@@ -51,6 +53,16 @@ extension ACPClientTools {
             callId: callId,
             status: "completed",
             title: commandString,
+            locations: locations,
+            content: [
+                [
+                    "type": "content",
+                    "content": [
+                        "type": "text",
+                        "text": resultText
+                    ]
+                ]
+            ],
             sendJSON: sendJSON
         )
             

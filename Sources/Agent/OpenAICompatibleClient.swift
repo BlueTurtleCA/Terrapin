@@ -10,6 +10,7 @@ import Foundation
 import FoundationNetworking
 #endif
 import Helpers
+import Logger
 import Stores
 
 /// Client for any local AI server that speaks the OpenAI-compatible
@@ -26,6 +27,10 @@ public struct OpenAICompatibleClient: LLMClient {
     private let model: String
     private let debugLog: Bool
     private let debugLogDirectory: URL?
+    /// Optional sink for request/response diagnostics. When nil, the client
+    /// stays silent (tests). Production wiring passes the OS logger, which on
+    /// Windows writes to stderr.
+    private let logger: Loggable?
     private let transport: Transport
 
     // Global sequence so consecutive calls get consecutive, diffable filenames.
@@ -44,15 +49,18 @@ public struct OpenAICompatibleClient: LLMClient {
     public init(
         endpoint: URL,
         model: String = "default",
-        debugLog: Bool = false
+        debugLog: Bool = false,
+        logger: Loggable? = nil
     ) {
-        // Dedicated session — no shared cache (Apple platforms; on Windows/Linux
-        // HTTP.send creates a fresh per-call session built from this configuration).
-        // The watchdog in HTTP.send bounds connect + response head; the body is
-        // not cut by it — the client-side idle watchdog is the real bound.
+        // Dedicated session — no shared cache (Apple platforms; on Linux
+        // HTTP.send derives a fresh per-call session from this configuration;
+        // on Windows the session is unused — the WinHTTP transport opens its
+        // own handles per request). The watchdog in HTTP.send bounds connect +
+        // response head; the body is not cut by it — the client-side idle
+        // watchdog is the real bound.
         let session = URLSession(configuration: .ephemeral)
         let timeout: TimeInterval = 300
-        self.init(endpoint: endpoint, model: model, debugLog: debugLog) { request in
+        self.init(endpoint: endpoint, model: model, debugLog: debugLog, logger: logger) { request in
             try await HTTP.send(request: request, timeout: timeout, session: session)
         }
     }
@@ -61,12 +69,14 @@ public struct OpenAICompatibleClient: LLMClient {
         endpoint: URL,
         model: String = "default",
         debugLog: Bool = false,
+        logger: Loggable? = nil,
         transport: @escaping Transport
     ) {
         self.endpoint = endpoint
         self.model = model
         self.debugLog = debugLog
         self.debugLogDirectory = debugLog ? TerrapinPaths.logsDirectory : nil
+        self.logger = logger
         self.transport = transport
     }
 
@@ -96,6 +106,13 @@ public struct OpenAICompatibleClient: LLMClient {
             Self.writeDebugLog(encodedBody, to: directory)
         }
 
+        logger?.debug(
+            "LLM request -> POST \(endpoint.absoluteString) | model=\(model)"
+                + (slotId.map { " slot_id=\($0)" } ?? "")
+                + " | body=\(encodedBody.count) bytes messages=\(messages.count) tools=\(tools.count)"
+        )
+
+        let started = Date()
         let response: HTTPResponse
         do {
             response = try await transport(request)
@@ -103,21 +120,38 @@ public struct OpenAICompatibleClient: LLMClient {
             // Task was cancelled (session/cancel); surface it as such so the
             // agent stops quietly instead of reporting a dropped connection.
             throw CancellationError()
+        } catch {
+            logger?.debug(
+                "LLM request failed before response (after \(Self.format(Date().timeIntervalSince(started)))): \(describeError(error))"
+            )
+            throw error
         }
 
+        let headElapsed = Date().timeIntervalSince(started)
+
         if !(200...299).contains(response.status) {
+            logger?.debug("LLM error response: HTTP \(response.status) after \(Self.format(headElapsed))")
             var body = ""
             do {
-                let data = try await HTTP.bodyData(of: response, maxBytes: 5_000_000)
+                let data = try await HTTP.bodyData(of: response, maxBytes: 64_000)
                 body = String(decoding: data, as: UTF8.self)
-            } catch {}
+            } catch {
+                logger?.debug("LLM error body was unreadable: \(describeError(error))")
+            }
+            logger?.debug("LLM error response body: \(Self.oneLine(body, limit: 2_000))")
             throw LLMError.httpStatus(response.status, body: body)
         }
+
+        logger?.debug("LLM response head: HTTP \(response.status) (\(Self.format(headElapsed)))")
 
         var content = ""
         var reasoning = ""
         var usage: LLMUsage?
         var toolCallFragments: [Int: AccumulatedToolCall] = [:]
+        /// Set when the server ends the stream with an `{"error": {...}}`
+        /// chunk. The turn must fail with this instead of returning a partial
+        /// or empty response that looks like a final answer.
+        var serverError: String?
 
         // Split the byte stream into lines, tolerating chunks that
         // arrive mid-line.
@@ -133,6 +167,13 @@ public struct OpenAICompatibleClient: LLMClient {
                     completionTokens: chunkUsage.completionTokens ?? 0,
                     cachedTokens: chunkUsage.promptTokensDetails?.cachedTokens
                 )
+            }
+
+            // A server-reported error (e.g. `{"error":{"code":"request_timeout"}}`)
+            // is raised after the read loop ends.
+            if let error = chunk.error, serverError == nil {
+                serverError = Self.formatServerError(error) ?? "server reported an error (no details)"
+                logger?.debug("LLM error chunk: \(serverError!)")
             }
 
             guard let delta = chunk.choices?.first?.delta else { return }
@@ -190,6 +231,7 @@ public struct OpenAICompatibleClient: LLMClient {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            logger?.debug("LLM stream interrupted: \(describeError(error))")
             throw LLMError.streamInterrupted
         }
 
@@ -206,6 +248,14 @@ public struct OpenAICompatibleClient: LLMClient {
             throw CancellationError()
         }
 
+        // A server-reported error chunk (e.g. `request_timeout`) is
+        // authoritative: fail the turn instead of returning a partial or
+        // empty response that looks like a final answer.
+        if let serverError {
+            logger?.debug("LLM turn failed: \(serverError)")
+            throw LLMError.serverError(message: serverError)
+        }
+
         let toolCalls = toolCallFragments.keys.sorted().compactMap { index -> ToolCall? in
             guard let fragment = toolCallFragments[index], !fragment.name.isEmpty else {
                 return nil
@@ -220,8 +270,13 @@ public struct OpenAICompatibleClient: LLMClient {
         }
 
         guard !content.isEmpty || !toolCalls.isEmpty || !reasoning.isEmpty else {
+            logger?.debug("LLM response was empty (no content, no tool calls, no reasoning)")
             throw LLMError.badResponse
         }
+
+        logger?.debug(
+            "LLM turn complete: \(content.count) chars, \(toolCallFragments.count) tool calls, elapsed \(Self.format(Date().timeIntervalSince(started)))"
+        )
 
         return LLMResponse(
             content: content.isEmpty ? nil : content,
@@ -277,7 +332,44 @@ public struct OpenAICompatibleClient: LLMClient {
             return nil
         case .idle:
             if Task.isCancelled { throw CancellationError() }
+            logger?.debug("LLM idle watchdog fired: no bytes for \(Self.format(idleTimeout))")
             throw URLError(.timedOut)
+        }
+    }
+
+    // MARK: - Log Formatting
+
+    /// Formats an elapsed interval for log lines (e.g. "0.2s", "31.0s").
+    private static func format(_ seconds: TimeInterval) -> String {
+        "\(String(format: "%.1f", seconds))s"
+    }
+
+    /// Flattens a body into a single line for one-line log entries, truncating
+    /// at `limit` characters.
+    private static func oneLine(_ body: String, limit: Int) -> String {
+        let flat = body
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard flat.count > limit else { return flat }
+        return String(flat.prefix(limit)) + "..."
+    }
+
+    /// Builds a human-readable message from a server-reported error chunk.
+    /// Returns nil when the chunk carries nothing useful.
+    private static func formatServerError(_ error: StreamChunk.ServerError) -> String? {
+        let message = error.message?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = error.code?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (message, code) {
+        case (let m?, let c?) where !m.isEmpty && !c.isEmpty:
+            return "\(m) [\(c)]"
+        case (let m?, _) where !m.isEmpty:
+            return m
+        case (_, let c?) where !c.isEmpty:
+            return c
+        default:
+            return nil
         }
     }
 
@@ -377,6 +469,33 @@ public struct OpenAICompatibleClient: LLMClient {
         // still decode, and servers vary on how strictly they follow the spec.
         let choices: [Choice]?
         let usage: Usage?
+        let error: ServerError?
+
+        /// An error report inside an SSE chunk, e.g.
+        /// `{"error":{"message": "...", "code": "request_timeout"}}`.
+        /// `code` decodes from either a string or a number — servers vary.
+        struct ServerError: Decodable {
+            let message: String?
+            let type: String?
+            let code: String?
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                message = try? container.decodeIfPresent(String.self, forKey: .message)
+                type = try? container.decodeIfPresent(String.self, forKey: .type)
+                if let stringCode = try? container.decodeIfPresent(String.self, forKey: .code) {
+                    code = stringCode
+                } else if let intCode = try? container.decodeIfPresent(Int.self, forKey: .code) {
+                    code = String(intCode)
+                } else {
+                    code = nil
+                }
+            }
+
+            enum CodingKeys: String, CodingKey {
+                case message, type, code
+            }
+        }
 
         struct Usage: Decodable {
             let promptTokens: Int?

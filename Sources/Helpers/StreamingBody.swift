@@ -6,11 +6,15 @@
 //
 // Streaming body machinery for Windows and Linux (swift-corelibs-foundation).
 //
-// The platform delivers the response head and body chunks through the legacy
+// Linux delivers the response head and body chunks through the legacy
 // URLSessionDataDelegate callbacks: the head via
 // `urlSession(_:dataTask:didReceive:completionHandler:)` (status/headers,
 // fired as soon as the server responds) and the body via
 // `urlSession(_:dataTask:didReceive:)` (partial chunks as libcurl reads them).
+// Windows delivers them through the async WinHTTP shim instead
+// (WinHTTPTransport.swift — see the file header for why URLSession is not
+// used there); both transports push into this same queue and gate on this
+// same head waiter, so the consumer side never branches.
 //
 // Constraints this platform imposes (verified on Swift 6.4.3, Windows):
 // - The disposition from the head completion handler is ignored; aborting on
@@ -30,21 +34,34 @@ import FoundationNetworking
 
 #if !canImport(Darwin)
 
-/// A thread-safe chunk queue behind the non-Darwin streaming transport.
+/// A thread-safe chunk queue behind the non-Darwin streaming transports: the
+/// WinHTTP shim on Windows (WinHTTPTransport.swift) and the URLSession
+/// delegate on Linux. Both push wire chunks into this queue and gate the
+/// response head on the HeadWaiter below; the consumer side never branches.
 ///
-/// The delegate pushes each wire chunk into the queue; the body iterator
+/// The transport pushes each wire chunk into the queue; the body iterator
 /// pulls them. On completion (normal end, or an error) the stream is marked
 /// finished: the iterator drains anything still buffered, then throws the
 /// stored error or returns nil.
 ///
-/// The task, the session and the delegate are retained for the life of the
-/// body - without these references the underlying request would be torn down
-/// (and its callbacks would stop firing) while the response is still being
+/// The transport's keep-alive objects — the task/session/delegate on Linux,
+/// the WinHTTP handle on Windows — are retained for the life of the body:
+/// without these references the underlying request would be torn down (and
+/// its callbacks would stop firing) while the response is still being
 /// consumed. The feed is held by the HTTPBody for the body's whole lifetime.
 final class StreamingBodyFeed: @unchecked Sendable {
     var keepAliveTask: URLSessionDataTask?
     var keepAliveSession: URLSession?
+    #if !os(Windows)
     var keepAliveDelegate: StreamingDelegate?
+    #endif
+    #if os(Windows)
+    /// The WinHTTP transport's keep-alive (Windows only). Owning it here ties
+    /// the request's life to the body's: dropping an unconsumed response
+    /// releases the handle, whose deinit cancels the request (th_cancel is
+    /// idempotent, so a request that already finished is a no-op).
+    var keepAliveWinHTTP: WinHTTPHandle?
+    #endif
 
     private struct State {
         var pending: [Data] = []
@@ -104,6 +121,12 @@ final class StreamingBodyFeed: @unchecked Sendable {
             return w
         }
         keepAliveTask?.cancel()
+        #if os(Windows)
+        // WinHTTP transport: stop the wire too. Idempotent; without this a
+        // cancelled body iteration would leave the server streaming (and an
+        // LLM generating) into a dead stream until it finished on its own.
+        keepAliveWinHTTP?.cancel()
+        #endif
         waiter?.resume(throwing: CancellationError())
     }
 
@@ -234,8 +257,11 @@ final class HeadWaiter: @unchecked Sendable {
     }
 }
 
-/// The URLSession delegate behind the non-Darwin streaming transport.
-/// Callbacks arrive on a serial OperationQueue in dispatch order.
+#if !os(Windows)
+/// The URLSession delegate behind the Linux streaming transport. On Windows
+/// the WinHTTP shim (WinHTTPTransport.swift) feeds the queue instead, so this
+/// delegate is compiled out there. Callbacks arrive on a serial
+/// OperationQueue in dispatch order.
 final class StreamingDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     let feed: StreamingBodyFeed
     let headWaiter: HeadWaiter
@@ -270,5 +296,6 @@ final class StreamingDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskD
         feed.complete(error: error)
     }
 }
+#endif
 
 #endif

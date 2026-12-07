@@ -3,6 +3,28 @@
 
 import PackageDescription
 
+// The WinHTTP shim target exists only on Windows (macOS streams via
+// URLSession.bytes(for:), Linux via the URLSession delegate path — neither is
+// affected by the swift-corelibs-foundation upload stall the shim works
+// around). The manifest is evaluated on the host building the package, so the
+// host OS decides which graph we get.
+#if os(Windows)
+let helpersDependencies: [Target.Dependency] = ["Stores", "CTerrapinWinHTTP"]
+// Swift does not allow `#if` inside a collection literal, so the Windows-only
+// target is declared here and concatenated onto the `targets:` array below.
+let winhttpTargets: [Target] = [
+    .target(
+        name: "CTerrapinWinHTTP",
+        linkerSettings: [
+            .linkedLibrary("winhttp")
+        ]
+    )
+]
+#else
+let helpersDependencies: [Target.Dependency] = ["Stores"]
+let winhttpTargets: [Target] = []
+#endif
+
 let package = Package(
     name: "Terrapin",
     platforms: [
@@ -28,9 +50,7 @@ let package = Package(
         ),
         .target(
             name: "Helpers",
-            dependencies: [
-                "Stores"
-            ]
+            dependencies: helpersDependencies
         ),
         .target(
             name: "Tools",
@@ -81,5 +101,5 @@ let package = Package(
                 "Helpers"
             ]
         )
-    ]
+    ] + winhttpTargets // CTerrapinWinHTTP on Windows builds (declared above).
 )

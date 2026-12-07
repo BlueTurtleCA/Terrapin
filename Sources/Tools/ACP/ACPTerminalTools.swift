@@ -92,7 +92,7 @@ extension ACPClientTools {
         let created = await createTerminal(args: args, cwd: cwd, sessionId: sessionId, callId: callId)
         guard case .id(let terminalId) = created else {
             if case .failure(let message) = created {
-                Self.sendToolCall(sessionId: sessionId, callId: callId, name: "run_command", title: title, status: "in_progress", sendJSON: sendJSON)
+                Self.sendToolCall(sessionId: sessionId, callId: callId, name: "run_command", title: title, status: "in_progress", rawInput: args, sendJSON: sendJSON)
                 Self.sendToolCallUpdate(sessionId: sessionId, callId: callId, status: "failed", sendJSON: sendJSON)
                 return message
             }
@@ -109,6 +109,7 @@ extension ACPClientTools {
             title: title,
             status: "in_progress",
             terminalId: terminalId,
+            rawInput: args,
             sendJSON: sendJSON
         )
 
@@ -213,11 +214,12 @@ extension ACPClientTools {
                 title: title,
                 status: "in_progress",
                 terminalId: terminalId,
+                rawInput: args,
                 sendJSON: sendJSON
             )
             return "Terminal created: \(terminalId)"
         case .failure(let message):
-            Self.sendToolCall(sessionId: sessionId, callId: callId, name: "terminal_create", title: title, status: "in_progress", sendJSON: sendJSON)
+            Self.sendToolCall(sessionId: sessionId, callId: callId, name: "terminal_create", title: title, status: "in_progress", rawInput: args, sendJSON: sendJSON)
             Self.sendToolCallUpdate(sessionId: sessionId, callId: callId, status: "failed", sendJSON: sendJSON)
             return message
         }

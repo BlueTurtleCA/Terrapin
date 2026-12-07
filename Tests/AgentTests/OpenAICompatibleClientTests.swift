@@ -12,10 +12,23 @@
 
 import Foundation
 import Helpers
+import Logger
 import Stores
 import Testing
 
 @testable import Agent
+
+/// A logger that records the messages it receives.
+final class RecordingLogger: Loggable, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _messages: [String] = []
+
+    func debug(_ message: String) {
+        lock.withLock { _messages.append(message) }
+    }
+
+    var messages: [String] { lock.withLock { _messages } }
+}
 
 /// A record of one request the client sent through the stub transport.
 private final class RequestRecorder: @unchecked Sendable {
@@ -42,6 +55,8 @@ private enum StubBehavior: Sendable {
     case stream(status: Int = 200, chunks: [Data], tail: HTTPBody.Tail = .finish)
     /// Record the request, then never return (the response head phase hangs).
     case hangTransport
+    /// Record the request, then throw a URLError (the response head never arrives).
+    case failTransport(URLError.Code)
 }
 
 private let stubEndpoint = URL(string: "http://127.0.0.1:8080/v1/chat/completions")!
@@ -50,18 +65,21 @@ private let stubEndpoint = URL(string: "http://127.0.0.1:8080/v1/chat/completion
 private struct TestHarness {
     let client: OpenAICompatibleClient
     let recorder: RequestRecorder
+    let logger: RecordingLogger?
 }
 
 /// Builds a client whose transport records the request and fabricates a
 /// response, per `behavior`.
 private func makeHarness(
     behavior: StubBehavior,
-    model: String = "test-model"
+    model: String = "test-model",
+    logger: RecordingLogger? = nil
 ) -> TestHarness {
     let recorder = RequestRecorder()
     let client = OpenAICompatibleClient(
         endpoint: stubEndpoint,
         model: model,
+        logger: logger,
         transport: { request in
             recorder.append(.init(
                 method: request.httpMethod ?? "",
@@ -73,12 +91,14 @@ private func makeHarness(
             case .hangTransport:
                 try await Task.sleep(for: .seconds(60))
                 return HTTPResponse(status: 200, headers: [:], body: HTTPBody(chunks: []))
+            case .failTransport(let code):
+                throw URLError(code)
             case .stream(let status, let chunks, let tail):
                 return HTTPResponse(status: status, headers: [:], body: HTTPBody(chunks: chunks, tail: tail))
             }
         }
     )
-    return TestHarness(client: client, recorder: recorder)
+    return TestHarness(client: client, recorder: recorder, logger: logger)
 }
 
 /// Wraps JSON chunk payloads in SSE `data:` lines, ending with [DONE].
@@ -427,6 +447,135 @@ struct OpenAICompatibleClientTests {
             #expect(body == "server exploded")
         } catch {
             Issue.record("expected LLMError.httpStatus, got \(error)")
+        }
+    }
+
+    @Test("a transport failure logs the exact error and propagates")
+    func transportFailureLogsError() async throws {
+        let logger = RecordingLogger()
+        let harness = makeHarness(
+            behavior: .failTransport(.notConnectedToInternet),
+            logger: logger
+        )
+
+        do {
+            _ = try await harness.client.complete(
+                messages: [userMessage],
+                tools: [],
+                slotId: nil,
+                onContent: { _ in },
+                onThought: { _ in }
+            )
+            Issue.record("expected a transport error")
+        } catch {
+            // Expected — the exact error must propagate.
+        }
+
+        #expect(logger.messages.contains { $0.contains("failed before response") })
+        #expect(logger.messages.contains { $0.contains("URLError") })
+    }
+
+    @Test("non-2xx responses log the status and body")
+    func logsErrorResponse() async throws {
+        let logger = RecordingLogger()
+        let harness = makeHarness(
+            behavior: .stream(status: 503, chunks: [Data("server unavailable".utf8)]),
+            logger: logger
+        )
+
+        do {
+            _ = try await harness.client.complete(
+                messages: [userMessage],
+                tools: [],
+                slotId: nil,
+                onContent: { _ in },
+                onThought: { _ in }
+            )
+            Issue.record("expected LLMError.httpStatus")
+        } catch LLMError.httpStatus(let code, _) {
+            #expect(code == 503)
+        } catch {
+            Issue.record("expected LLMError.httpStatus, got \(error)")
+        }
+
+        #expect(logger.messages.contains { $0.contains("HTTP 503") })
+        #expect(logger.messages.contains { $0.contains("server unavailable") })
+    }
+
+    @Test("a dropped stream logs the underlying error")
+    func logsStreamError() async throws {
+        let logger = RecordingLogger()
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"par"}}]}"#]).utf8)], tail: .fail),
+            logger: logger
+        )
+
+        do {
+            _ = try await harness.client.complete(
+                messages: [userMessage],
+                tools: [],
+                slotId: nil,
+                onContent: { _ in },
+                onThought: { _ in }
+            )
+            Issue.record("expected LLMError.streamInterrupted")
+        } catch LLMError.streamInterrupted {
+            // Expected.
+        } catch {
+            Issue.record("expected LLMError.streamInterrupted, got \(error)")
+        }
+
+        #expect(logger.messages.contains { $0.contains("stream interrupted") })
+    }
+
+    @Test("an SSE error chunk fails the turn with the server's message")
+    func errorChunkFailsTurn() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
+                #"{"choices":[{"delta":{"content":"partial"}}]}"#,
+                #"{"error":{"message":"request timeout","type":"server_error","code":"request_timeout"}}"#,
+            ]).utf8)])
+        )
+
+        do {
+            _ = try await harness.client.complete(
+                messages: [userMessage],
+                tools: [],
+                slotId: nil,
+                onContent: { _ in },
+                onThought: { _ in }
+            )
+            Issue.record("expected LLMError.serverError")
+        } catch LLMError.serverError(let message) {
+            #expect(message.contains("request timeout"))
+            #expect(message.contains("request_timeout"))
+        } catch {
+            Issue.record("expected LLMError.serverError, got \(error)")
+        }
+    }
+
+    @Test("an SSE error chunk with a numeric code still surfaces")
+    func errorChunkNumericCode() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([
+                #"{"error":{"message":"boom","code":408}}"#,
+            ]).utf8)])
+        )
+
+        do {
+            _ = try await harness.client.complete(
+                messages: [userMessage],
+                tools: [],
+                slotId: nil,
+                onContent: { _ in },
+                onThought: { _ in }
+            )
+            Issue.record("expected LLMError.serverError")
+        } catch LLMError.serverError(let message) {
+            #expect(message.contains("boom"))
+            #expect(message.contains("408"))
+        } catch {
+            Issue.record("expected LLMError.serverError, got \(error)")
         }
     }
 

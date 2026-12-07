@@ -22,6 +22,7 @@ extension ACPClientTools {
         locations: [[String: Any]]? = nil,
         content: [[String: Any]]? = nil,
         terminalId: String? = nil,
+        rawInput: [String: Any]? = nil,
         sendJSON: ([String: Any]) -> Void
     ) {
         var update: [String: Any] = [
@@ -38,10 +39,16 @@ extension ACPClientTools {
         if let content {
             update["content"] = content
         }
+        if let rawInput {
+            update["rawInput"] = rawInput
+        }
         if let terminalId {
-            update["content"] = [
-                ["type": "terminal", "terminalId": terminalId]
-            ]
+            // The terminal block joins any other content blocks rather than
+            // replacing them, so a call can embed a terminal and still carry
+            // diffs or text content.
+            var blocks = update["content"] as? [[String: Any]] ?? []
+            blocks.append(["type": "terminal", "terminalId": terminalId])
+            update["content"] = blocks
         }
         sendJSON([
             "jsonrpc": "2.0",

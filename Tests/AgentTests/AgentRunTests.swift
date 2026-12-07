@@ -87,6 +87,52 @@ struct AgentRunTests {
         #expect(await harness.store.lastUsageTokens(for: harness.sessionId) == 129)
     }
 
+    @Test("usage_update reports the turn-start estimate and the server measurement")
+    func usageUpdateEmitted() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [
+                .response(
+                    LLMResponse(
+                        content: "Done.",
+                        usage: LLMUsage(promptTokens: 120, completionTokens: 8)
+                    )
+                )
+            ]),
+            contextWindow: 4096
+        )
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", recorder: recorder)
+
+        let usages = recorder.updates("usage_update")
+        // One turn-start estimate, then the server-measured reading.
+        #expect(usages.count == 2)
+        #expect(usages.allSatisfy { $0["size"] as? Int == 4096 })
+        #expect(usages[1]["used"] as? Int == 128)
+    }
+
+    @Test("a tool round refreshes the usage reading")
+    func toolRoundRefreshesUsage() async {
+        let tool = testToolDefinition("tool_a")
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [
+                .response(LLMResponse(content: nil, toolCalls: [
+                    ToolCall(id: "call_1", function: FunctionCall(name: "tool_a", arguments: "{}"))
+                ])),
+                .response(LLMResponse(content: "ok")),
+            ]),
+            tools: [tool],
+            contextWindow: 4096
+        )
+        let recorder = Recorder()
+        await harness.run(prompt: "go", tools: [tool], recorder: recorder)
+
+        // The turn-start estimate plus the post-tool-round refresh; the
+        // scripted responses carry no server usage, so nothing measured.
+        let usages = recorder.updates("usage_update")
+        #expect(usages.count == 2)
+        #expect(usages.allSatisfy { $0["size"] as? Int == 4096 })
+    }
+
     // MARK: - Tool Calls
 
     @Test("tool calls are executed and fed back to the model")
@@ -241,7 +287,29 @@ struct AgentRunTests {
         let recorder = Recorder()
         await harness.run(prompt: "hi", recorder: recorder)
 
-        #expect(recorder.chunks == ["⚠️ Error connecting to local AI server."])
+        #expect(recorder.chunks == ["⚠️ Error connecting to local AI server. (HTTP 503: boom)"])
+    }
+
+    @Test("an HTTP error with an empty body warns with the code")
+    func httpErrorEmptyBody() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [.failure(LLMError.httpStatus(500, body: ""))])
+        )
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", recorder: recorder)
+
+        #expect(recorder.chunks == ["⚠️ Error connecting to local AI server. (HTTP 500 (empty body))"])
+    }
+
+    @Test("a server error chunk warns with the server's own message")
+    func serverErrorWarning() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [.failure(LLMError.serverError(message: "request timeout [request_timeout]"))])
+        )
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", recorder: recorder)
+
+        #expect(recorder.chunks == ["⚠️ AI server error: request timeout [request_timeout]"])
     }
 
     @Test("a dropped stream warns about the connection")
@@ -344,6 +412,126 @@ struct AgentRunTests {
         #expect(toolMessages[0].content == "Result of tool_a")
         #expect(toolMessages[1].content == "Cancelled by user before this tool ran.")
         #expect(toolMessages[1].toolCallId == "call_2")
+    }
+
+    // MARK: - Steering
+
+    @Test("a steered message joins the running turn at the next round boundary")
+    func steeredMessageJoinsTurn() async {
+        let tool = testToolDefinition("tool_a")
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [
+                .response(LLMResponse(content: nil, toolCalls: [
+                    ToolCall(id: "call_1", function: FunctionCall(name: "tool_a", arguments: "{}")),
+                ])),
+                .response(LLMResponse(content: "Done.")),
+            ]),
+            tools: [tool]
+        )
+        // The tool executes between the two LLM calls, so the steer lands
+        // deterministically before the round boundary of the second call.
+        let box = SteerBox()
+        harness.provider.onExecute = { _ in _ = box.steer("change course") }
+
+        let recorder = Recorder()
+        await harness.run(prompt: "go", tools: [tool], steerInbox: box, recorder: recorder)
+
+        // The second call sees the steered user message after the tool result.
+        let secondCall = harness.llm.calls[1].messages
+        #expect(secondCall.count == 5)
+        #expect(secondCall[3].role == "tool")
+        #expect(secondCall[4].role == "user")
+        #expect(secondCall[4].content == "change course")
+
+        // Saved history ends with [assistant, tool, user(steered), assistant].
+        let history = await harness.store.history(for: harness.sessionId) ?? []
+        #expect(history.suffix(4).map(\.role) == ["assistant", "tool", "user", "assistant"])
+        #expect(history[history.count - 2].content == "change course")
+    }
+
+    @Test("no user message is injected between tool calls of one batch")
+    func noInjectionInsideToolBatch() async {
+        let toolA = testToolDefinition("tool_a")
+        let toolB = testToolDefinition("tool_b")
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [
+                .response(LLMResponse(content: nil, toolCalls: [
+                    ToolCall(id: "call_1", function: FunctionCall(name: "tool_a", arguments: "{}")),
+                    ToolCall(id: "call_2", function: FunctionCall(name: "tool_b", arguments: "{}")),
+                ])),
+                .response(LLMResponse(content: "ok")),
+            ]),
+            tools: [toolA, toolB]
+        )
+        let box = SteerBox()
+        let provider = harness.provider
+        // Steer inside the batch, on the first tool execution only (so the
+        // queued message is unambiguous); executions includes the current one.
+        harness.provider.onExecute = { _ in
+            if provider.executions.count == 1 {
+                _ = box.steer("mid-batch steer")
+            }
+        }
+
+        let recorder = Recorder()
+        await harness.run(prompt: "go", tools: [toolA, toolB], steerInbox: box, recorder: recorder)
+
+        // The second call's messages keep every tool_call immediately answered
+        // by its tool message, with no user role interleaved.
+        let secondCall = harness.llm.calls[1].messages
+        #expect(secondCall.count == 6)
+        #expect(secondCall[2].toolCalls?.count == 2)
+        #expect(secondCall[3].role == "tool")
+        #expect(secondCall[3].toolCallId == "call_1")
+        #expect(secondCall[4].role == "tool")
+        #expect(secondCall[4].toolCallId == "call_2")
+        #expect(secondCall[5].role == "user")
+        #expect(secondCall[5].content == "mid-batch steer")
+    }
+
+    @Test("multiple steers join into one user message")
+    func multipleSteersJoinOneMessage() async {
+        let tool = testToolDefinition("tool_a")
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [
+                .response(LLMResponse(content: nil, toolCalls: [
+                    ToolCall(id: "call_1", function: FunctionCall(name: "tool_a", arguments: "{}")),
+                ])),
+                .response(LLMResponse(content: "ok")),
+            ]),
+            tools: [tool]
+        )
+        let box = SteerBox()
+        harness.provider.onExecute = { _ in
+            _ = box.steer("first steer")
+            _ = box.steer("second steer")
+        }
+
+        let recorder = Recorder()
+        await harness.run(prompt: "go", tools: [tool], steerInbox: box, recorder: recorder)
+
+        let secondCall = harness.llm.calls[1].messages
+        let userMessages = secondCall.filter { $0.role == "user" }
+        #expect(userMessages.count == 2) // the original prompt plus one steered
+        #expect(userMessages.last?.content == "first steer\n\nsecond steer")
+    }
+
+    @Test("a closed box injects nothing")
+    func closedBoxInjectsNothing() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [.response(LLMResponse(content: "ok"))])
+        )
+        let box = SteerBox()
+        box.close()
+        #expect(box.steer("late steer") == false)
+
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", steerInbox: box, recorder: recorder)
+
+        // The rejected message stays with the client; the history is untouched.
+        #expect(box.drain() == nil)
+        let history = await harness.store.history(for: harness.sessionId) ?? []
+        #expect(history.map(\.role) == ["system", "user", "assistant"])
     }
 
     // MARK: - Slot Mapping
