@@ -167,6 +167,19 @@ public struct Agent: Sendable {
         // can reuse its KV cache across turns and only process the delta.
         let slotId = Self.slotId(for: sessionId, count: slotCount)
 
+        // The session's model and reasoning-level selections (set via
+        // session/set_config_option), applied to every model call of the
+        // turn. "off" (or no selection) sends no reasoning parameter.
+        let modelOverride = await sessionStore.selectedModel(for: sessionId)
+        let reasoningEffort: String?
+        if let level = await sessionStore.selectedReasoningLevel(for: sessionId),
+            level != "off"
+        {
+            reasoningEffort = level
+        } else {
+            reasoningEffort = nil
+        }
+
         // Session-scoped providers are layered onto the base registry for
         // this turn only (see ACPServer.handlePrompt).
         let turnRegistry = sessionTools.isEmpty
@@ -237,6 +250,8 @@ public struct Agent: Sendable {
                     messages: history,
                     tools: tools,
                     slotId: slotId,
+                    model: modelOverride,
+                    reasoningEffort: reasoningEffort,
                     onContent: { text in
                         onChunk(text)
                     },

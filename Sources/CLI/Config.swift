@@ -25,6 +25,10 @@ struct Config: Sendable {
     let defaultClient: ClientKind
     /// Additional skill directories from `--skills-dir` / `AI_SKILLS_DIR`.
     let skillDirectories: [String]
+    /// Reasoning levels offered in the ACP `thought_level` config option,
+    /// from `--reasoning-levels` / `AI_REASONING_LEVELS` (comma-separated).
+    /// Empty means no reasoning selector is advertised.
+    let reasoningLevels: [String]
 
     /// The OpenAI-compatible chat completions endpoint derived from the server base URL.
     var chatCompletionsURL: URL {
@@ -77,6 +81,15 @@ struct Config: Sendable {
             }
             ?? .xcode
         let skillDirectories = Self.skillDirectories(args: args, env: env)
+        let reasoningLevels =
+            (argValue("--reasoning-levels", in: args) ?? env["AI_REASONING_LEVELS"])
+            .map { raw in
+                raw
+                    .split(separator: ",")
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .filter { !$0.isEmpty }
+            }
+            ?? ["off", "low", "medium", "high"]
 
         guard let serverURL = URL(string: serverURLString) else {
             fatalError("Invalid AI server URL: \(serverURLString)")
@@ -89,7 +102,8 @@ struct Config: Sendable {
             slots: slots,
             debugLog: debugLog,
             defaultClient: defaultClient,
-            skillDirectories: skillDirectories
+            skillDirectories: skillDirectories,
+            reasoningLevels: reasoningLevels
         )
     }
 

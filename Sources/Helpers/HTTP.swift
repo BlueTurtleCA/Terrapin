@@ -184,11 +184,13 @@ public struct HTTPBody: @unchecked Sendable, AsyncSequence {
         /// tokens flow as soon as they are complete, while big bodies still
         /// batch.
         private mutating func nextStreamedChunk() async throws -> Data? {
-            guard let underlying = underlying else { return nil }
+            guard underlying != nil else { return nil }
             while true {
                 let byte: UInt8?
                 do {
-                    byte = try await underlying.next()
+                    guard var current = underlying else { return nil }
+                    byte = try await current.next()
+                    self.underlying = current
                 } catch {
                     throw error
                 }

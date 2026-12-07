@@ -319,6 +319,46 @@ public struct ContextManager {
         }
     }
 
+    /// The model ids the AI server lists at its `/v1/models` endpoint, in
+    /// the server's order (empty when the endpoint is missing or unreadable).
+    /// Used to offer a model selector to ACP clients.
+    public static func availableModels(_ endpoint: String) async -> [String] {
+        await availableModels(endpoint) { url in
+            let response = try await HTTP.send(
+                method: "GET",
+                url: url,
+                headers: ["Accept": "application/json"],
+                timeout: 10
+            )
+            return try await HTTP.bodyData(of: response, maxBytes: 2_000_000)
+        }
+    }
+
+    /// Testable variant of ``availableModels(_:)`` with an injectable fetcher.
+    static func availableModels(
+        _ endpoint: String,
+        fetch: @Sendable (URL) async throws -> Data
+    ) async -> [String] {
+        let candidateURLs = [
+            "\(endpoint)/api/v1/models",
+            "\(endpoint)/v1/models",
+        ].compactMap { URL(string: $0) }
+
+        for url in candidateURLs {
+            guard let data = try? await fetch(url),
+                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                let models = json["data"] as? [[String: Any]]
+            else {
+                continue
+            }
+            let ids = models.compactMap { $0["id"] as? String }
+            if !ids.isEmpty {
+                return ids
+            }
+        }
+        return []
+    }
+
     /// Testable variant of ``resolveModelInfo(_:)`` with an injectable fetcher.
     static func resolveModelInfo(
         _ endpoint: String,

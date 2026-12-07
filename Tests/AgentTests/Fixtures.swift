@@ -71,6 +71,8 @@ struct FakeLLMCall: Sendable {
     let messages: [ChatMessage]
     let tools: [ToolDefinition]
     let slotId: Int?
+    let model: String?
+    let reasoningEffort: String?
 }
 
 /// A scripted LLMClient: returns outcomes in order (or repeats `repeating`
@@ -94,11 +96,21 @@ final class FakeLLMClient: LLMClient, @unchecked Sendable {
         messages: [ChatMessage],
         tools: [ToolDefinition],
         slotId: Int?,
+        model: String?,
+        reasoningEffort: String?,
         onContent: @escaping @Sendable (String) -> Void,
         onThought: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponse {
         let outcome: ScriptedResponse = lock.withLock {
-            _calls.append(FakeLLMCall(messages: messages, tools: tools, slotId: slotId))
+            _calls.append(
+                FakeLLMCall(
+                    messages: messages,
+                    tools: tools,
+                    slotId: slotId,
+                    model: model,
+                    reasoningEffort: reasoningEffort
+                )
+            )
             if queue.isEmpty {
                 return repeating ?? .failure(FakeLLMError.exhausted)
             }

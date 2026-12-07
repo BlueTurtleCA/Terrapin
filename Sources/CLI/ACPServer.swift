@@ -22,6 +22,14 @@ final class ACPServer: Sendable {
     private let clientChannel: ClientChannel
     private let clientTools: ACPClientTools
     private let debugLog: Bool
+    // The model catalog offered in the `model` config option: the server's
+    // available models (with the configured default always included).
+    private let availableModels: [String]
+    // The configured default model, used when a session has no selection.
+    private let defaultModel: String
+    // The reasoning levels offered in the `thought_level` config option;
+    // empty means no reasoning selector is advertised.
+    private let reasoningLevels: [String]
     private let stdoutLock = NSLock()
     // In-flight session/prompt tasks, keyed by session id. Guarded by
     // taskLock so session/cancel can find and stop the running turn.
@@ -46,6 +54,9 @@ final class ACPServer: Sendable {
         clientTools: ACPClientTools,
         defaultClient: ClientKind,
         debugLog: Bool,
+        availableModels: [String],
+        defaultModel: String,
+        reasoningLevels: [String],
         logger: Loggable
     ) {
         self.agent = agent
@@ -57,6 +68,9 @@ final class ACPServer: Sendable {
         self.clientChannel = clientChannel
         self.clientTools = clientTools
         self.clientKind = defaultClient
+        self.availableModels = availableModels
+        self.defaultModel = defaultModel
+        self.reasoningLevels = reasoningLevels
 
         // Deliver agent-initiated client requests (fs/*, terminal/*) to stdout.
         clientChannel.setSender { [weak self] json in
@@ -116,6 +130,8 @@ final class ACPServer: Sendable {
             await handlePrompt(json: json, hasId: hasId, reqId: reqId)
         case "session/delete":
             await handleDeleteSession(json: json, hasId: hasId, reqId: reqId)
+        case "session/set_config_option":
+            await handleSetConfigOption(json: json, hasId: hasId, reqId: reqId)
         case "session/cancel":
             await handleCancel(json: json)
         case "_session/steering":
@@ -216,7 +232,10 @@ final class ACPServer: Sendable {
         sendJSON([
             "jsonrpc": "2.0",
             "id": reqId.value,
-            "result": ["sessionId": newSessionId],
+            "result": [
+                "sessionId": newSessionId,
+                "configOptions": await configOptions(for: newSessionId),
+            ],
         ])
     }
 
@@ -323,9 +342,12 @@ final class ACPServer: Sendable {
         let cwd = await sessionStore.getCWD(for: sessionId) ?? clientCwd
         await setupMCPServers(params: params, cwd: cwd, sessionId: sessionId)
 
-        // Replay the conversation so the client can display it. Tool calls
-        // and tool results are not replayed; the full history is retained
-        // server-side for the model's context.
+        // Replay the conversation so the client can display it. Per the ACP
+        // spec the replay covers the entire conversation "like session/prompt",
+        // so tool calls and their results are replayed too — best-effort:
+        // kind and title are inferred from the persisted call, statuses are
+        // settled at completed, and live-only state (terminals, diffs) is
+        // omitted.
         if let history = await sessionStore.history(for: sessionId) {
             for message in history {
                 switch message.role {
@@ -353,16 +375,144 @@ final class ACPServer: Sendable {
                     if let text = message.content, !text.isEmpty {
                         sendChunk(sessionId: sessionId, text: text)
                     }
+                    for call in message.toolCalls ?? [] {
+                        ACPClientTools.sendReplayToolCall(
+                            sessionId: sessionId,
+                            call: call,
+                            sendJSON: sendJSON
+                        )
+                    }
+                case "tool":
+                    if let callId = message.toolCallId,
+                        let text = message.content,
+                        !text.isEmpty
+                    {
+                        ACPClientTools.sendReplayToolResult(
+                            sessionId: sessionId,
+                            callId: callId,
+                            text: text,
+                            sendJSON: sendJSON
+                        )
+                    }
                 default:
                     break
                 }
             }
         }
 
+        // Replay the session's current working plan (when it has one) so
+        // clients can restore their plan view right after the history —
+        // the plan is not part of the message history itself.
+        if let plan = await sessionStore.currentPlan(for: sessionId), !plan.isEmpty {
+            sendJSON([
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": [
+                    "sessionId": sessionId,
+                    "update": [
+                        "sessionUpdate": "plan",
+                        "entries": plan.map { entry in
+                            ["content": entry.content, "status": entry.status] as [String: Any]
+                        },
+                    ],
+                ],
+            ])
+        }
+
         sendJSON([
             "jsonrpc": "2.0",
             "id": reqId.value,
-            "result": ["sessionId": sessionId],
+            "result": [
+                "sessionId": sessionId,
+                "configOptions": await configOptions(for: sessionId),
+            ],
+        ])
+    }
+
+    /// The `configOptions` list advertised for a session: the model selector
+    /// (current value from the session's selection) and the reasoning-level
+    /// selector (when reasoning levels are configured).
+    private func configOptions(for sessionId: String) async -> [[String: Any]] {
+        let selectedModel = await sessionStore.selectedModel(for: sessionId)
+        let selectedLevel = await sessionStore.selectedReasoningLevel(for: sessionId)
+        return ACPConfigOptions.jsonObjects(
+            ACPConfigOptions.make(
+                availableModels: availableModels,
+                defaultModel: defaultModel,
+                selectedModel: selectedModel,
+                reasoningLevels: reasoningLevels,
+                selectedReasoningLevel: selectedLevel
+            )
+        )
+    }
+
+    /// Handles session/set_config_option: validates the requested value
+    /// against the advertised options, persists the session's selection, and
+    /// responds with the complete configOptions state (the ACP spec requires
+    /// the full list so dependent options can change).
+    private func handleSetConfigOption(
+        json: [String: Any],
+        hasId: Bool,
+        reqId: RPCID?
+    ) async {
+        guard hasId, let reqId else { return }
+        let params = json["params"] as? [String: Any]
+        let sessionId = params?["sessionId"] as? String ?? ""
+        let configId = params?["configId"] as? String ?? ""
+        let value = params?["value"] as? String
+
+        guard !sessionId.isEmpty, !configId.isEmpty, let value else {
+            sendError(reqId: reqId, code: -32602, message: "Missing sessionId, configId, or value")
+            return
+        }
+
+        guard await sessionStore.loadSession(for: sessionId) else {
+            sendError(
+                reqId: reqId,
+                code: -32002,
+                message: "Session not found: \(sessionId)"
+            )
+            return
+        }
+
+        switch configId {
+        case ACPConfigOptions.modelOptionID:
+            let models = ACPConfigOptions.effectiveModels(
+                availableModels: availableModels,
+                defaultModel: defaultModel
+            )
+            guard models.contains(value) || value == defaultModel else {
+                sendError(
+                    reqId: reqId,
+                    code: -32602,
+                    message: "Unknown model: \(value)"
+                )
+                return
+            }
+            await sessionStore.setSelectedModel(value, for: sessionId)
+        case ACPConfigOptions.reasoningOptionID:
+            guard reasoningLevels.contains(value) else {
+                sendError(
+                    reqId: reqId,
+                    code: -32602,
+                    message: "Unknown reasoning level: \(value)"
+                )
+                return
+            }
+            await sessionStore.setSelectedReasoningLevel(value, for: sessionId)
+        default:
+            sendError(
+                reqId: reqId,
+                code: -32602,
+                message: "Unknown config option: \(configId)"
+            )
+            return
+        }
+
+        sendJSON([
+            "jsonrpc": "2.0",
+            "id": reqId.value,
+            "result": ["configOptions": await configOptions(for: sessionId)],
         ])
     }
 

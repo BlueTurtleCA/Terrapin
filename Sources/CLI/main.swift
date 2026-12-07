@@ -39,6 +39,14 @@ let clientChannel = ClientChannel()
 let modelInfo = await ContextManager.resolveModelInfo(
     config.serverURL.absoluteString
 )
+
+// The model catalog for the ACP `model` config option: what the server
+// lists at /v1/models, with the configured model always offered (servers
+// that don't expose the catalog fall back to just the configured model).
+var modelCatalog = await ContextManager.availableModels(config.serverURL.absoluteString)
+if !modelCatalog.contains(config.model) {
+    modelCatalog.insert(config.model, at: 0)
+}
 let clientTools = ACPClientTools(
     clientChannel: clientChannel,
     supportsVision: modelInfo.supportsVision
@@ -106,6 +114,9 @@ let server = ACPServer(
     clientTools: clientTools,
     defaultClient: config.defaultClient,
     debugLog: config.debugLog,
+    availableModels: modelCatalog,
+    defaultModel: config.model,
+    reasoningLevels: config.reasoningLevels,
     logger: logger
 )
 logger.debug("=== Swift ACP Agent Started with Tool Calling ===")

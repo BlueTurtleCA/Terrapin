@@ -102,11 +102,18 @@ func describeError(_ error: Error) -> String {
 /// cached context when the new prompt extends the previous one on the same
 /// slot, so only the delta is processed. Servers that don't know the field
 /// ignore it.
+///
+/// `model` overrides the client's configured default model for this call
+/// (the session's selection via `session/set_config_option`); `reasoningEffort`
+/// is sent as the OpenAI-compatible `reasoning_effort` parameter when
+/// non-nil. Servers that don't know the field ignore it.
 public protocol LLMClient: Sendable {
     func complete(
         messages: [ChatMessage],
         tools: [ToolDefinition],
         slotId: Int?,
+        model: String?,
+        reasoningEffort: String?,
         onContent: @escaping @Sendable (String) -> Void,
         onThought: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponse

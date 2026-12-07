@@ -84,9 +84,13 @@ public struct OpenAICompatibleClient: LLMClient {
         messages: [ChatMessage],
         tools: [ToolDefinition],
         slotId: Int?,
+        model: String?,
+        reasoningEffort: String?,
         onContent: @escaping @Sendable (String) -> Void,
         onThought: @escaping @Sendable (String) -> Void
     ) async throws -> LLMResponse {
+        // The session's selection wins over the configured default.
+        let effectiveModel = model ?? self.model
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -94,10 +98,11 @@ public struct OpenAICompatibleClient: LLMClient {
         encoder.outputFormatting = [.sortedKeys]
         let encodedBody = try encoder.encode(
             ChatCompletionRequest(
-                model: model,
+                model: effectiveModel,
                 messages: messages,
                 tools: tools,
-                slotId: slotId
+                slotId: slotId,
+                reasoningEffort: reasoningEffort
             )
         )
         request.httpBody = encodedBody
@@ -107,8 +112,9 @@ public struct OpenAICompatibleClient: LLMClient {
         }
 
         logger?.debug(
-            "LLM request -> POST \(endpoint.absoluteString) | model=\(model)"
+            "LLM request -> POST \(endpoint.absoluteString) | model=\(effectiveModel)"
                 + (slotId.map { " slot_id=\($0)" } ?? "")
+                + (reasoningEffort.map { " reasoning_effort=\($0)" } ?? "")
                 + " | body=\(encodedBody.count) bytes messages=\(messages.count) tools=\(tools.count)"
         )
 
@@ -400,12 +406,17 @@ public struct OpenAICompatibleClient: LLMClient {
         // llama.cpp: pins the request to a server slot so its KV cache is
         // reused when the prompt extends the previous one. Omitted when nil.
         let slotId: Int?
+        // The session's reasoning level, sent as the OpenAI-compatible
+        // `reasoning_effort` parameter. Omitted when nil; servers that don't
+        // know the field ignore it.
+        let reasoningEffort: String?
 
         init(
             model: String,
             messages: [ChatMessage],
             tools: [ToolDefinition],
-            slotId: Int?
+            slotId: Int?,
+            reasoningEffort: String? = nil
         ) {
             self.model = model
             self.messages = messages
@@ -414,6 +425,7 @@ public struct OpenAICompatibleClient: LLMClient {
             self.stream = true
             self.streamOptions = StreamOptions(includeUsage: true)
             self.slotId = slotId
+            self.reasoningEffort = reasoningEffort
         }
 
         enum CodingKeys: String, CodingKey {
@@ -421,6 +433,7 @@ public struct OpenAICompatibleClient: LLMClient {
             case toolChoice = "tool_choice"
             case streamOptions = "stream_options"
             case slotId = "slot_id"
+            case reasoningEffort = "reasoning_effort"
         }
     }
 

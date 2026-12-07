@@ -25,6 +25,11 @@ public actor SessionStore {
     // The agent's current working plan per session, reported through the
     // update_plan tool. Re-injected into the history on compaction.
     private var plans: [String: [PlanEntry]] = [:]
+    // Per-session model and reasoning-level selections (ACP session config
+    // options), set via session/set_config_option. Nil means "use the
+    // configured default".
+    private var selectedModels: [String: String] = [:]
+    private var selectedReasoningLevels: [String: String] = [:]
     private let sessionsDirectory: URL
     private let logger: Loggable
     
@@ -128,6 +133,27 @@ public actor SessionStore {
         plans[sessionId] = plan
         persist(sessionId)
     }
+
+    // The session's model selection, or nil to use the configured default.
+    public func selectedModel(for sessionId: String) -> String? {
+        selectedModels[sessionId]
+    }
+
+    public func setSelectedModel(_ model: String?, for sessionId: String) {
+        selectedModels[sessionId] = model
+        persist(sessionId)
+    }
+
+    // The session's reasoning-level selection, or nil to use the configured
+    // default (no reasoning parameter sent to the server).
+    public func selectedReasoningLevel(for sessionId: String) -> String? {
+        selectedReasoningLevels[sessionId]
+    }
+
+    public func setSelectedReasoningLevel(_ level: String?, for sessionId: String) {
+        selectedReasoningLevels[sessionId] = level
+        persist(sessionId)
+    }
     
     // Get chat history or fallback to standard system prompt
     public func getHistory(for sessionId: String, defaultSystemPrompt: String) -> [ChatMessage] {
@@ -170,6 +196,12 @@ public actor SessionStore {
         }
         if let tokens = record.lastUsageTokens {
             lastUsageTokens[sessionId] = tokens
+        }
+        if let model = record.model {
+            selectedModels[sessionId] = model
+        }
+        if let level = record.reasoningLevel {
+            selectedReasoningLevels[sessionId] = level
         }
         plans[sessionId] = record.plan
         histories[sessionId] = record.history
@@ -215,6 +247,8 @@ public actor SessionStore {
         contextWindows[sessionId] = nil
         lastUsageTokens[sessionId] = nil
         plans[sessionId] = nil
+        selectedModels[sessionId] = nil
+        selectedReasoningLevels[sessionId] = nil
         do {
             try FileManager.default.removeItem(at: fileURL(for: sessionId))
         } catch let error as NSError where
@@ -237,6 +271,8 @@ public actor SessionStore {
         var contextWindow: Int?
         var lastUsageTokens: Int?
         var plan: [PlanEntry]?
+        var model: String?
+        var reasoningLevel: String?
     }
 
     /// File for a session. Session IDs are normally UUIDs, but clients may
@@ -292,7 +328,9 @@ public actor SessionStore {
             networkState: networkStates[sessionId],
             contextWindow: contextWindows[sessionId],
             lastUsageTokens: lastUsageTokens[sessionId],
-            plan: plans[sessionId]
+            plan: plans[sessionId],
+            model: selectedModels[sessionId],
+            reasoningLevel: selectedReasoningLevels[sessionId]
         )
         do {
             try FileManager.default.createDirectory(

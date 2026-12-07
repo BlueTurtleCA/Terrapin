@@ -132,6 +132,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [testTool],
             slotId: 3,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -172,12 +174,67 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
 
         let body = try JSONSerialization.jsonObject(with: harness.recorder.requests[0].body) as? [String: Any]
         #expect(body?["slot_id"] == nil)
+    }
+
+    @Test("the per-call model overrides the configured default")
+    func modelOverride() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]).utf8)])
+        )
+
+        _ = try await harness.client.complete(
+            messages: [userMessage],
+            tools: [],
+            slotId: nil,
+            model: "other-model",
+            reasoningEffort: nil,
+            onContent: { _ in },
+            onThought: { _ in }
+        )
+
+        let body = try JSONSerialization.jsonObject(with: harness.recorder.requests[0].body) as? [String: Any]
+        #expect(body?["model"] as? String == "other-model")
+    }
+
+    @Test("reasoning_effort is sent when provided and omitted when nil")
+    func reasoningEffort() async throws {
+        let harness = makeHarness(
+            behavior: .stream(chunks: [Data(sse([#"{"choices":[{"delta":{"content":"ok"}}]}"#]).utf8)])
+        )
+
+        _ = try await harness.client.complete(
+            messages: [userMessage],
+            tools: [],
+            slotId: nil,
+            model: nil,
+            reasoningEffort: "high",
+            onContent: { _ in },
+            onThought: { _ in }
+        )
+        let withEffort = try JSONSerialization.jsonObject(with: harness.recorder.requests[0].body) as? [String: Any]
+        #expect(withEffort?["reasoning_effort"] as? String == "high")
+        // The configured default model is still used when no override is given.
+        #expect(withEffort?["model"] as? String == "test-model")
+
+        _ = try await harness.client.complete(
+            messages: [userMessage],
+            tools: [],
+            slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
+            onContent: { _ in },
+            onThought: { _ in }
+        )
+        let withoutEffort = try JSONSerialization.jsonObject(with: harness.recorder.requests[1].body) as? [String: Any]
+        #expect(withoutEffort?["reasoning_effort"] == nil)
     }
 
     // MARK: - SSE Parsing
@@ -196,6 +253,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: recorder.chunk,
             onThought: recorder.thought
         )
@@ -221,6 +280,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: recorder.chunk,
             onThought: recorder.thought
         )
@@ -241,6 +302,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: recorder.chunk,
             onThought: recorder.thought
         )
@@ -264,6 +327,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -287,6 +352,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -308,6 +375,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -331,6 +400,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -355,6 +426,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -374,6 +447,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -396,6 +471,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
@@ -414,6 +491,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -438,6 +517,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -463,6 +544,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -488,6 +571,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -515,6 +600,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -542,6 +629,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -567,6 +656,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -588,6 +679,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -616,6 +709,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -644,6 +739,8 @@ struct OpenAICompatibleClientTests {
                 messages: [userMessage],
                 tools: [],
                 slotId: nil,
+                model: nil,
+                reasoningEffort: nil,
                 onContent: { _ in },
                 onThought: { _ in }
             )
@@ -675,6 +772,8 @@ struct OpenAICompatibleClientTests {
             messages: [userMessage, toolMessage],
             tools: [],
             slotId: nil,
+            model: nil,
+            reasoningEffort: nil,
             onContent: { _ in },
             onThought: { _ in }
         )
