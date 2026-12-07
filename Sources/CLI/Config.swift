@@ -25,10 +25,11 @@ struct Config: Sendable {
     let defaultClient: ClientKind
     /// Additional skill directories from `--skills-dir` / `AI_SKILLS_DIR`.
     let skillDirectories: [String]
-    /// Reasoning levels offered in the ACP `thought_level` config option,
+    /// Reasoning levels advertised in the ACP `thought_level` config option,
     /// from `--reasoning-levels` / `AI_REASONING_LEVELS` (comma-separated).
-    /// Empty means no reasoning selector is advertised.
-    let reasoningLevels: [String]
+    /// Nil (the flag unset) means Terrapin advertises whatever the server
+    /// reports about the model; an empty list means no reasoning selector.
+    let reasoningLevels: [String]?
 
     /// The OpenAI-compatible chat completions endpoint derived from the server base URL.
     var chatCompletionsURL: URL {
@@ -89,7 +90,6 @@ struct Config: Sendable {
                     .map { $0.trimmingCharacters(in: .whitespaces) }
                     .filter { !$0.isEmpty }
             }
-            ?? ["off", "low", "medium", "high"]
 
         guard let serverURL = URL(string: serverURLString) else {
             fatalError("Invalid AI server URL: \(serverURLString)")

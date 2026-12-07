@@ -47,6 +47,26 @@ var modelCatalog = await ContextManager.availableModels(config.serverURL.absolut
 if !modelCatalog.contains(config.model) {
     modelCatalog.insert(config.model, at: 0)
 }
+
+// The reasoning levels for the ACP `thought_level` config option: an
+// explicit --reasoning-levels wins; otherwise the levels the model itself
+// reports, with "none" offered for no reasoning; otherwise no selector
+// rather than levels the model never stated.
+let reasoningLevels: [String]
+if let configured = config.reasoningLevels {
+    reasoningLevels = configured
+} else if let efforts = modelInfo.reasoningEfforts, !efforts.isEmpty {
+    let none = ACPConfigOptions.reasoningNone
+    reasoningLevels = (efforts.contains(none) ? [] : [none]) + efforts
+} else {
+    reasoningLevels = []
+}
+switch reasoningLevels.isEmpty {
+case true:
+    logger.debug("No reasoning levels to advertise: the model reports none")
+case false:
+    logger.debug("Advertised reasoning levels: \(reasoningLevels.joined(separator: ","))")
+}
 let clientTools = ACPClientTools(
     clientChannel: clientChannel,
     supportsVision: modelInfo.supportsVision
@@ -116,7 +136,7 @@ let server = ACPServer(
     debugLog: config.debugLog,
     availableModels: modelCatalog,
     defaultModel: config.model,
-    reasoningLevels: config.reasoningLevels,
+    reasoningLevels: reasoningLevels,
     logger: logger
 )
 logger.debug("=== Swift ACP Agent Started with Tool Calling ===")

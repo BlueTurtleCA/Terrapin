@@ -72,14 +72,14 @@ struct ACPConfigOptionsTests {
             availableModels: ["model-a"],
             defaultModel: "model-a",
             selectedModel: "retired-model",
-            reasoningLevels: ["off", "high"],
+            reasoningLevels: ["none", "high"],
             selectedReasoningLevel: "retired-level"
         )
 
         let model = try! #require(options.first)
         #expect(model.currentValue == "model-a")
         let level = try! #require(options.last)
-        #expect(level.currentValue == "off")
+        #expect(level.currentValue == "none")
     }
 
     @Test("the reasoning option follows the model option with the configured levels")
@@ -88,7 +88,7 @@ struct ACPConfigOptionsTests {
             availableModels: ["model-a"],
             defaultModel: "model-a",
             selectedModel: nil,
-            reasoningLevels: ["off", "low", "high"],
+            reasoningLevels: ["none", "low", "high"],
             selectedReasoningLevel: "low"
         )
 
@@ -97,13 +97,29 @@ struct ACPConfigOptionsTests {
         #expect(level.id == ACPConfigOptions.reasoningOptionID)
         #expect(level.category == "thought_level")
         #expect(level.currentValue == "low")
-        #expect(level.options.map(\.value) == ["off", "low", "high"])
+        #expect(level.options.map(\.value) == ["none", "low", "high"])
         #expect(level.options.first?.description == "No extended reasoning")
         #expect(level.options.last?.description == nil)
     }
 
-    @Test("a selection of 'off' is honored as the current value")
-    func offSelection() {
+    @Test("an unselected session advertises an empty current level")
+    func unselectedReasoning() {
+        let options = ACPConfigOptions.make(
+            availableModels: ["model-a"],
+            defaultModel: "model-a",
+            selectedModel: nil,
+            reasoningLevels: ["none", "low", "high"],
+            selectedReasoningLevel: nil
+        )
+
+        // No selection means no effort parameter is sent, so the current
+        // value stays empty instead of claiming "none".
+        let level = try! #require(options.last)
+        #expect(level.currentValue == "")
+    }
+
+    @Test("a selection that is not offered falls back to the first level")
+    func retiredSelection() {
         let options = ACPConfigOptions.make(
             availableModels: ["model-a"],
             defaultModel: "model-a",
@@ -112,8 +128,8 @@ struct ACPConfigOptionsTests {
             selectedReasoningLevel: "off"
         )
 
-        // "off" is not offered here, so the current value falls back to the
-        // first listed level.
+        // "off" (the level before it was renamed to "none") is not offered
+        // here, so the current value falls back to the first listed level.
         let level = try! #require(options.last)
         #expect(level.currentValue == "low")
     }
@@ -124,7 +140,7 @@ struct ACPConfigOptionsTests {
             availableModels: ["model-a"],
             defaultModel: "model-a",
             selectedModel: nil,
-            reasoningLevels: ["off"],
+            reasoningLevels: ["none"],
             selectedReasoningLevel: nil
         )
 

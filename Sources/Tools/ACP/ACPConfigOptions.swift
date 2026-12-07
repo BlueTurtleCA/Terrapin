@@ -90,9 +90,9 @@ public enum ACPConfigOptions {
     /// The id of the reasoning-level selector option (the ACP category of
     /// the same name).
     public static let reasoningOptionID = "thought_level"
-    /// The level value that means "no extended reasoning": the agent sends
-    /// no reasoning parameter to the server for it.
-    public static let reasoningOff = "off"
+    /// The level value that means "no extended reasoning": it is offered as
+    /// is and sent to the server as the effort `none`.
+    public static let reasoningNone = "none"
 
     /// The model selector's available values: the catalog when it has any,
     /// otherwise just the configured default.
@@ -100,9 +100,13 @@ public enum ACPConfigOptions {
         availableModels.isEmpty ? [defaultModel] : availableModels
     }
 
-    /// Builds the advertised options. A stored selection that is no longer
-    /// valid (e.g. the server stopped offering the model) falls back to the
-    /// default, so `currentValue` is always a listed option.
+    /// Builds the advertised options. A stored model selection that is no
+    /// longer valid (e.g. the server stopped offering the model) falls back
+    /// to the default, so the model `currentValue` is always a listed
+    /// option. An unselected reasoning level advertises an empty
+    /// `currentValue` ("unspecified"): no reasoning-effort parameter is
+    /// sent for the session until the user picks one, and clients render an
+    /// empty current value as no selection.
     public static func make(
         availableModels: [String],
         defaultModel: String,
@@ -139,9 +143,14 @@ public enum ACPConfigOptions {
             let currentLevel: String
             if let selectedReasoningLevel, reasoningLevels.contains(selectedReasoningLevel) {
                 currentLevel = selectedReasoningLevel
+            } else if selectedReasoningLevel == nil {
+                // No selection: no reasoning-effort parameter is sent for
+                // the session, so advertise no level rather than claiming
+                // one (e.g. "none") the session is not actually using.
+                currentLevel = ""
             } else {
-                currentLevel = reasoningLevels.contains(reasoningOff)
-                    ? reasoningOff
+                currentLevel = reasoningLevels.contains(reasoningNone)
+                    ? reasoningNone
                     : reasoningLevels[0]
             }
             options.append(
@@ -155,7 +164,7 @@ public enum ACPConfigOptions {
                         ACPConfigSelectOption(
                             value: level,
                             name: level.capitalized,
-                            description: level == reasoningOff
+                            description: level == reasoningNone
                                 ? "No extended reasoning"
                                 : nil
                         )

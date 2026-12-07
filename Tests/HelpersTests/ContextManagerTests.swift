@@ -898,6 +898,37 @@ struct ResolveModelInfoTests {
         #expect(info.supportsVision == nil)
     }
 
+    @Test func splashReasoningEffortsAreReported() async {
+        let response = modelsResponse([
+            [
+                "id": "local/qwen",
+                "context_length": 139257,
+                "reasoning": [
+                    "thinks": true,
+                    "efforts": ["low", "high", "xhigh"],
+                    "default": "low",
+                ],
+            ],
+        ])
+        let info = await ContextManager.resolveModelInfo(
+            endpoint,
+            fetch: fetchStub(apiV1: response, v1: nil)
+        )
+        #expect(info.reasoningEfforts == ["low", "high", "xhigh"])
+    }
+
+    @Test func serversWithoutReasoningInfoReportNilEfforts() async {
+        // llama.cpp-style entry: no reasoning object at all.
+        let response = modelsResponse([
+            ["id": "model", "state": "loaded", "meta": ["n_ctx": 32768]],
+        ])
+        let info = await ContextManager.resolveModelInfo(
+            endpoint,
+            fetch: fetchStub(apiV1: response, v1: nil)
+        )
+        #expect(info.reasoningEfforts == nil)
+    }
+
     @Test func unreachableServerYieldsNilInfo() async {
         let info = await ContextManager.resolveModelInfo(
             endpoint,

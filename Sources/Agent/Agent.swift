@@ -169,13 +169,13 @@ public struct Agent: Sendable {
 
         // The session's model and reasoning-level selections (set via
         // session/set_config_option), applied to every model call of the
-        // turn. "off" (or no selection) sends no reasoning parameter.
+        // turn. A legacy "off" selection (from before the level was renamed
+        // to "none") is sent as the effort "none"; no selection sends no
+        // reasoning parameter at all.
         let modelOverride = await sessionStore.selectedModel(for: sessionId)
         let reasoningEffort: String?
-        if let level = await sessionStore.selectedReasoningLevel(for: sessionId),
-            level != "off"
-        {
-            reasoningEffort = level
+        if let level = await sessionStore.selectedReasoningLevel(for: sessionId) {
+            reasoningEffort = level == "off" ? "none" : level
         } else {
             reasoningEffort = nil
         }

@@ -80,7 +80,7 @@ CLI arguments take precedence over environment variables.
 | `--debug-log` | `AI_DEBUG_LOG` | `false` | Write each LLM request body and MCP tool call to `~/.terrapin/logs/` for prefix-stability debugging. |
 | `--default-client` | `AI_DEFAULT_CLIENT` | `xcode` | Client assumed when the connecting ACP client does not identify itself (`xcode`, `androidstudio`, `snail`, or `generic`). |
 | `--skills-dir` | `AI_SKILLS_DIR` | none | Additional skill directories. The flag is repeatable; the environment variable is colon-separated on macOS/Linux and semicolon-separated on Windows. |
-| `--reasoning-levels` | `AI_REASONING_LEVELS` | `off,low,medium,high` | Comma-separated reasoning levels advertised in the `thought_level` session config option. An empty value advertises no reasoning selector. |
+| `--reasoning-levels` | `AI_REASONING_LEVELS` | model-reported | Comma-separated reasoning levels advertised in the `thought_level` session config option. By default Terrapin advertises the levels the model itself reports (the `efforts` in its `reasoning` object at `/v1/models`), prefixed with `none`, and advertises no selector when the server reports none. An empty value always advertises no reasoning selector. |
 | — | `TAVILY_API_KEY` | unset | If set, `web_search` uses the Tavily API; otherwise it falls back to DuckDuckGo. |
 
 ## Tools

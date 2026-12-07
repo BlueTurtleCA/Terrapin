@@ -69,13 +69,16 @@ During a turn (and during `session/load` replay), Terrapin emits
 The `session/new` and `session/load` responses advertise a `configOptions`
 list: a `model` selector, built from the server's `/v1/models` catalog with
 the configured `--model` always offered, and a `thought_level` selector, built
-from `--reasoning-levels` (an empty list advertises no reasoning selector).
+from the levels the model itself reports (the `efforts` in its `reasoning`
+object at `/v1/models`), prefixed with `none`; `--reasoning-levels` overrides
+them, and an empty list advertises no reasoning selector.
 Clients change a value with `session/set_config_option`; Terrapin validates it
 against the advertised options, persists the session's selection, and responds
 with the complete config state. The selection is applied to every model call
 of the turn: the model overrides the `model` field of the chat-completions
-request, and the reasoning level is sent as `reasoning_effort` (`off` sends
-nothing). Selections persist with the session, so a reloaded session restores
+request, and the reasoning level is sent as `reasoning_effort` (no selection
+sends nothing; a session that stored the pre-rename `off` level sends
+`none`). Selections persist with the session, so a reloaded session restores
 its selectors.
 
 ## Working plans (`update_plan`)

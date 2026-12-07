@@ -31,8 +31,23 @@ struct AgentModelSelectionTests {
         #expect(call.reasoningEffort == "high")
     }
 
-    @Test("the 'off' reasoning level sends no reasoning parameter")
-    func offSendsNoReasoning() async {
+    @Test("the 'none' reasoning level is sent as the 'none' effort")
+    func noneSendsNone() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [.response(LLMResponse(content: "ok"))])
+        )
+        await harness.store.setSelectedReasoningLevel("none", for: harness.sessionId)
+
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", recorder: recorder)
+
+        let call = try! #require(harness.llm.calls.first)
+        #expect(call.model == nil)
+        #expect(call.reasoningEffort == "none")
+    }
+
+    @Test("a legacy 'off' selection is sent as the 'none' effort")
+    func legacyOffSendsNone() async {
         let harness = makeAgentHarness(
             llm: FakeLLMClient(responses: [.response(LLMResponse(content: "ok"))])
         )
@@ -43,7 +58,7 @@ struct AgentModelSelectionTests {
 
         let call = try! #require(harness.llm.calls.first)
         #expect(call.model == nil)
-        #expect(call.reasoningEffort == nil)
+        #expect(call.reasoningEffort == "none")
     }
 
     @Test("no selection leaves the model and reasoning at their defaults")

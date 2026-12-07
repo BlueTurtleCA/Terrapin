@@ -296,10 +296,15 @@ public struct ContextManager {
         /// (e.g. Splash's `"vision"` flag or an `"input_modalities"` list).
         /// Nil when the server does not report it.
         public let supportsVision: Bool?
+        /// The reasoning efforts the model itself reports (Splash's
+        /// `"reasoning"` object's `"efforts"` list, without "none"). Nil
+        /// when the server does not report them.
+        public let reasoningEfforts: [String]?
 
-        public init(contextWindow: Int?, supportsVision: Bool?) {
+        public init(contextWindow: Int?, supportsVision: Bool?, reasoningEfforts: [String]? = nil) {
             self.contextWindow = contextWindow
             self.supportsVision = supportsVision
+            self.reasoningEfforts = reasoningEfforts
         }
     }
 
@@ -371,8 +376,10 @@ public struct ContextManager {
 
         // The context window may come from a later URL when the first answer
         // lacks it (the original resolveContextWindow behavior); the vision
-        // flag is taken from the first response that identifies the model.
+        // and reasoning flags are taken from the first response that
+        // identifies the model.
         var vision: Bool?
+        var efforts: [String]?
         for url in candidateURLs {
             guard let data = try? await fetch(url),
                 let json = try? JSONSerialization.jsonObject(with: data)
@@ -388,14 +395,19 @@ public struct ContextManager {
             if vision == nil {
                 vision = Self.supportsVision(of: activeModel)
             }
+            if efforts == nil {
+                efforts = Self.reasoningEfforts(of: activeModel)
+            }
 
             if let ctx = Self.contextWindow(of: activeModel) {
-                return ModelInfo(contextWindow: ctx, supportsVision: vision)
+                return ModelInfo(
+                    contextWindow: ctx, supportsVision: vision, reasoningEfforts: efforts
+                )
             }
         }
 
         // Conservative fallback if metadata is unavailable
-        return ModelInfo(contextWindow: nil, supportsVision: vision)
+        return ModelInfo(contextWindow: nil, supportsVision: vision, reasoningEfforts: efforts)
     }
 
     /// Queries the AI server's endpoints to retrieve the loaded model's context window
@@ -473,5 +485,19 @@ public struct ContextManager {
             return modalities.contains("image")
         }
         return nil
+    }
+
+    /// The reasoning efforts a model entry says the model itself offers,
+    /// from Splash's `"reasoning"` object's `"efforts"` list (which names
+    /// the efforts besides none that the model's template renders
+    /// distinctly). Nil where the server does not report it, so callers can
+    /// tell "the model states none" from "the model says nothing".
+    private static func reasoningEfforts(of model: [String: Any]) -> [String]? {
+        guard let reasoning = model["reasoning"] as? [String: Any],
+            let efforts = reasoning["efforts"] as? [String]
+        else {
+            return nil
+        }
+        return efforts.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 }
