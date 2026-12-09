@@ -136,10 +136,55 @@ extension ACPClientTools {
         }
     }
 
-    /// The `title` for a replayed call: the tool name plus its primary
-    /// argument when there is one, so the client shows what the call acted
-    /// on rather than just the tool name.
+    /// The `title` for a replayed call, mirroring the built-in tools' live
+    /// presentation ("Reading File.swift", "Editing File.swift", ...) so a
+    /// replayed session reads the way the original turn did. Unknown tools
+    /// (e.g. MCP tools) fall back to the tool name plus its primary
+    /// argument when there is one.
     static func replayTitle(name: String, arguments: [String: Any]?) -> String {
+        func argString(_ key: String) -> String? {
+            guard let value = arguments?[key] as? String, !value.isEmpty else { return nil }
+            return value
+        }
+        func baseName(_ key: String) -> String? {
+            argString(key).map { URL(fileURLWithPath: $0).lastPathComponent }
+        }
+        switch name {
+        case "read_file":
+            if let fileName = baseName("path") { return "Reading \(fileName)" }
+        case "write_file":
+            if let fileName = baseName("path") { return "Writing \(fileName)" }
+        case "edit_file":
+            if let fileName = baseName("path") { return "Editing \(fileName)" }
+        case "delete_file":
+            if let fileName = baseName("path") { return "Deleting \(fileName)" }
+        case "list_directory":
+            if let dirName = baseName("path") { return "Listing \(dirName)" }
+        case "move_file":
+            if let fileName = baseName("path"), let newFileName = baseName("newPath") {
+                return "Moving \(fileName) to \(newFileName)"
+            }
+        case "grep_file":
+            if let query = argString("query") {
+                let isRegex = arguments?["isRegex"] as? Bool ?? true
+                let caseSensitive = arguments?["caseSensitive"] as? Bool ?? false
+                let flags = "\(isRegex ? "-E" : "-F")\(caseSensitive ? "" : " -i")"
+                return "grep \(flags) -e \(query)"
+            }
+        case "web_search":
+            if let query = argString("query") { return "Searching for '\(query)'" }
+        case "web_fetch":
+            if let url = argString("url") { return "Fetching URL \(url)" }
+        case "run_command":
+            if let command = argString("command") {
+                if let commandArgs = arguments?["args"] as? [String], !commandArgs.isEmpty {
+                    return command + " " + commandArgs.joined(separator: " ")
+                }
+                return command
+            }
+        default:
+            break
+        }
         for key in ["path", "command", "query", "url", "pattern"] {
             if let value = arguments?[key] as? String, !value.isEmpty {
                 return "\(name) \(value)"

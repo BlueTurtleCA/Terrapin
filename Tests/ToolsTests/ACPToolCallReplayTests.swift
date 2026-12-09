@@ -63,7 +63,7 @@ struct ACPToolCallReplayTests {
         #expect(update["name"] as? String == "read_file")
         #expect(update["kind"] as? String == "read")
         #expect(update["status"] as? String == "completed")
-        #expect(update["title"] as? String == "read_file foo.swift")
+        #expect(update["title"] as? String == "Reading foo.swift")
         #expect((update["rawInput"] as? [String: Any])?["path"] as? String == "foo.swift")
     }
 
@@ -83,17 +83,76 @@ struct ACPToolCallReplayTests {
         #expect(ACPClientTools.replayKind(for: "some_mcp_tool") == "execute")
     }
 
-    @Test("Title falls back to the tool name when no primary argument exists")
+    @Test("Replay titles mirror the built-in tools' live presentation")
+    func replayTitles() {
+        #expect(
+            ACPClientTools.replayTitle(name: "read_file", arguments: ["path": "src/foo.swift"])
+                == "Reading foo.swift"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "write_file", arguments: ["path": "foo.swift"])
+                == "Writing foo.swift"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "edit_file", arguments: ["path": "foo.swift"])
+                == "Editing foo.swift"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "delete_file", arguments: ["path": "foo.swift"])
+                == "Deleting foo.swift"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "list_directory", arguments: ["path": "src"])
+                == "Listing src"
+        )
+        #expect(
+            ACPClientTools.replayTitle(
+                name: "move_file",
+                arguments: ["path": "a.swift", "newPath": "b.swift"]
+            ) == "Moving a.swift to b.swift"
+        )
+        #expect(
+            ACPClientTools.replayTitle(
+                name: "grep_file",
+                arguments: ["query": "foo", "caseSensitive": true]
+            ) == "grep -E -e foo"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "web_search", arguments: ["query": "swift"])
+                == "Searching for 'swift'"
+        )
+        #expect(
+            ACPClientTools.replayTitle(
+                name: "web_fetch",
+                arguments: ["url": "https://example.com"]
+            ) == "Fetching URL https://example.com"
+        )
+        #expect(
+            ACPClientTools.replayTitle(
+                name: "run_command",
+                arguments: ["command": "git", "args": ["status", "-s"]]
+            ) == "git status -s"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "run_command", arguments: ["command": "ls"])
+                == "ls"
+        )
+    }
+
+    @Test("Title falls back to the tool name plus primary argument when the nice form does not apply")
     func titleFallback() {
         #expect(
             ACPClientTools.replayTitle(name: "update_plan", arguments: ["entries": []])
                 == "update_plan"
         )
-        #expect(
-            ACPClientTools.replayTitle(name: "run_command", arguments: ["command": "ls"])
-                == "run_command ls"
-        )
         #expect(ACPClientTools.replayTitle(name: "web_search", arguments: nil) == "web_search")
+        #expect(
+            ACPClientTools.replayTitle(name: "read_file", arguments: [:]) == "read_file"
+        )
+        #expect(
+            ACPClientTools.replayTitle(name: "some_mcp_tool", arguments: ["pattern": "x"])
+                == "some_mcp_tool x"
+        )
     }
 
     @Test("Unparsable arguments are dropped from rawInput")

@@ -94,7 +94,7 @@ extension ACPClientTools {
     static let grepTextFileDefinition = ToolDefinition(
         function: FunctionDefinition(
             name: "grep_file",
-            description: "Searches workspace files for an extended regex pattern (e.g. 'foo|bar', 'func\\s+\\w+').",
+            description: "Searches workspace files for an extended regex pattern (e.g. 'foo|bar', 'func\\s+\\w+'). The search is always confined to the session's workspace root: there is no parameter to search another directory. To search files outside the workspace, run a shell grep through the terminal tool instead.",
             parameters: [
                 "type": AnySendable("object"),
                 "properties": AnySendable([
@@ -104,7 +104,7 @@ extension ACPClientTools {
                     ]),
                     "pathPattern": AnySendable([
                         "type": AnySendable("string"),
-                        "description": AnySendable("Optional glob filter on file paths (e.g. '*.swift', 'Sources/*'). Patterns without '/' match the file name; patterns with '/' match the path relative to the workspace root. '*' does not cross directory boundaries; use '**' to match across directories.")
+                        "description": AnySendable("Optional glob filter on file paths within the workspace (e.g. '*.swift', 'Sources/*'). It only narrows the search inside the workspace; it never changes which directory is searched, so absolute paths outside the workspace cannot match. Patterns without '/' match the file name; patterns with '/' match the path relative to the workspace root. '*' does not cross directory boundaries; use '**' to match across directories.")
                     ]),
                     "caseSensitive": AnySendable([
                         "type": AnySendable("boolean"),

@@ -346,7 +346,7 @@ extension ACPClientTools {
             sessionId: sessionId,
             callId: callId,
             name: "edit_file",
-            title: "Writing \(fileName)",
+            title: "Editing \(fileName)",
             status: "in_progress",
             kind: "edit",
             locations: [["path": path]],
