@@ -176,4 +176,34 @@ struct AgentPromptTests {
         #expect(parts[1].contains("images you can see"))
         #expect(parts[2].isEmpty)
     }
+
+    @Test("a custom system prompt replaces the client template")
+    func customSystemPromptReplacesTemplate() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [.response(LLMResponse(content: "ok"))]),
+            skills: [testSkill],
+            customSystemPrompt: "CUSTOM {{CWD}}|{{PLATFORM_INSTRUCTIONS}}|{{TERMINAL_TOOLS}}|{{NETWORK_STATUS}}|{{SKILLS}}|{{CUSTOM_INSTRUCTIONS}}"
+        )
+        harness.temp.writeFile("AGENTS.md", contents: "Always use tabs.")
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", recorder: recorder)
+
+        let parts = blocks(systemPrompt(harness))
+        #expect(parts.count == 6)
+        #expect(systemPrompt(harness).hasPrefix("CUSTOM " + harness.cwd))
+        #expect(parts[4].contains("test-skill"))
+        #expect(parts[5].contains("Always use tabs."))
+    }
+
+    @Test("a custom system prompt applies to every client kind")
+    func customSystemPromptIgnoresClient() async {
+        let harness = makeAgentHarness(
+            llm: FakeLLMClient(responses: [.response(LLMResponse(content: "ok"))]),
+            customSystemPrompt: "CUSTOM {{CWD}}"
+        )
+        let recorder = Recorder()
+        await harness.run(prompt: "hi", client: .androidstudio, recorder: recorder)
+
+        #expect(systemPrompt(harness) == "CUSTOM " + harness.cwd)
+    }
 }

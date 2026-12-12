@@ -25,6 +25,10 @@ struct Config: Sendable {
     let defaultClient: ClientKind
     /// Additional skill directories from `--skills-dir` / `AI_SKILLS_DIR`.
     let skillDirectories: [String]
+    /// Custom system prompt file from `--prompt-file` / `AI_PROMPT_FILE`:
+    /// its contents replace the bundled client-specific system prompt
+    /// template for every session. Nil uses the per-client template.
+    let promptFile: String?
     /// Reasoning levels advertised in the ACP `thought_level` config option,
     /// from `--reasoning-levels` / `AI_REASONING_LEVELS` (comma-separated).
     /// Nil (the flag unset) means Terrapin advertises whatever the server
@@ -82,6 +86,7 @@ struct Config: Sendable {
             }
             ?? .xcode
         let skillDirectories = Self.skillDirectories(args: args, env: env)
+        let promptFile = argValue("--prompt-file", in: args) ?? env["AI_PROMPT_FILE"]
         let reasoningLevels =
             (argValue("--reasoning-levels", in: args) ?? env["AI_REASONING_LEVELS"])
             .map { raw in
@@ -103,6 +108,7 @@ struct Config: Sendable {
             debugLog: debugLog,
             defaultClient: defaultClient,
             skillDirectories: skillDirectories,
+            promptFile: promptFile,
             reasoningLevels: reasoningLevels
         )
     }

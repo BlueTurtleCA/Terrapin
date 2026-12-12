@@ -333,6 +333,7 @@ func makeAgentHarness(
     templates: [ClientKind: String] = testTemplates,
     platformInstructions: String = "",
     skills: [Skill] = [],
+    customSystemPrompt: String? = nil,
     slotCount: Int = 1,
     supportsVision: Bool? = nil,
     /// Wires the real `PlanTools` (update_plan) against the harness store,
@@ -356,12 +357,7 @@ func makeAgentHarness(
         systemPromptTemplates: templates,
         platformInstructions: platformInstructions,
         skillCatalog: { _ in SkillCatalog(skills: skills) },
-        promptCatalog: { cwd in
-            PromptCatalog.discover(
-                cwd: cwd,
-                userDirectory: temp.url.appendingPathComponent("no-user-prompts")
-            )
-        },
+        customSystemPrompt: customSystemPrompt,
         logger: NoOpLogger(),
         slotCount: slotCount,
         networkMonitor: NetworkMonitor(),

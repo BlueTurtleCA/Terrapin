@@ -83,11 +83,10 @@ let skillCatalog: @Sendable (String) -> SkillCatalog = { cwd in
     )
 }
 
-// Custom system prompt discovery: project + user prompt files, resolved per
-// session by the /prompt command.
-let promptCatalog: @Sendable (String) -> PromptCatalog = { cwd in
-    PromptCatalog.discover(cwd: cwd)
-}
+// The custom system prompt (--prompt-file / AI_PROMPT_FILE), read once at
+// startup: its contents replace the bundled client-specific template for
+// every session, so one Terrapin process can serve a single mode/persona.
+let customSystemPrompt = loadCustomSystemPrompt(from: config.promptFile)
 
 let toolRegistry = ToolRegistry([
     WebTools(), clientTools, SkillTools(catalog: skillCatalog), PlanTools(store: sessionStore),
@@ -126,7 +125,7 @@ let agent = Agent(
     systemPromptTemplates: loadSystemPromptTemplates(),
     platformInstructions: loadPlatformInstructions(),
     skillCatalog: skillCatalog,
-    promptCatalog: promptCatalog,
+    customSystemPrompt: customSystemPrompt,
     logger: logger,
     slotCount: config.slots,
     supportsVision: modelInfo.supportsVision
@@ -150,6 +149,22 @@ logger.debug("=== Swift ACP Agent Started with Tool Calling ===")
 await server.run()
 
 // MARK: - System Prompt Templates
+
+/// Reads the custom system prompt file named by `--prompt-file` /
+/// `AI_PROMPT_FILE`, or nil when the flag is unset. Tilde prefixes expand;
+/// a missing or empty file is a startup error, since the caller asked for a
+/// specific prompt.
+func loadCustomSystemPrompt(from path: String?) -> String? {
+    guard let path else { return nil }
+    let url = URL(filePath: (path as NSString).expandingTildeInPath)
+    guard
+        let contents = try? String(contentsOf: url, encoding: .utf8),
+        !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else {
+        fatalError("Failed to read custom system prompt file: \(url.path)")
+    }
+    return contents
+}
 
 /// Loads the bundled system prompt templates (one per client kind) from the
 /// compiled resources.

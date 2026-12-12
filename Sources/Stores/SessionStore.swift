@@ -30,10 +30,6 @@ public actor SessionStore {
     // configured default".
     private var selectedModels: [String: String] = [:]
     private var selectedReasoningLevels: [String: String] = [:]
-    // Per-session custom system prompt selection (the /prompt command): the
-    // name of a discovered prompt file whose contents replace the bundled
-    // client-specific template. Nil means "use the client default".
-    private var customPrompts: [String: String] = [:]
     private let sessionsDirectory: URL
     private let logger: Loggable
     
@@ -158,17 +154,6 @@ public actor SessionStore {
         selectedReasoningLevels[sessionId] = level
         persist(sessionId)
     }
-
-    // The session's custom system prompt selection, or nil to use the
-    // bundled client-specific template.
-    public func customPrompt(for sessionId: String) -> String? {
-        customPrompts[sessionId]
-    }
-
-    public func setCustomPrompt(_ name: String?, for sessionId: String) {
-        customPrompts[sessionId] = name
-        persist(sessionId)
-    }
     
     // Get chat history or fallback to standard system prompt
     public func getHistory(for sessionId: String, defaultSystemPrompt: String) -> [ChatMessage] {
@@ -220,7 +205,6 @@ public actor SessionStore {
         }
         plans[sessionId] = record.plan
         histories[sessionId] = record.history
-        customPrompts[sessionId] = record.customPrompt
         return true
     }
 
@@ -265,7 +249,6 @@ public actor SessionStore {
         plans[sessionId] = nil
         selectedModels[sessionId] = nil
         selectedReasoningLevels[sessionId] = nil
-        customPrompts[sessionId] = nil
         do {
             try FileManager.default.removeItem(at: fileURL(for: sessionId))
         } catch let error as NSError where
@@ -290,7 +273,6 @@ public actor SessionStore {
         var plan: [PlanEntry]?
         var model: String?
         var reasoningLevel: String?
-        var customPrompt: String?
     }
 
     /// File for a session. Session IDs are normally UUIDs, but clients may
@@ -348,8 +330,7 @@ public actor SessionStore {
             lastUsageTokens: lastUsageTokens[sessionId],
             plan: plans[sessionId],
             model: selectedModels[sessionId],
-            reasoningLevel: selectedReasoningLevels[sessionId],
-            customPrompt: customPrompts[sessionId]
+            reasoningLevel: selectedReasoningLevels[sessionId]
         )
         do {
             try FileManager.default.createDirectory(
