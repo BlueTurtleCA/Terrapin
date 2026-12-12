@@ -83,6 +83,12 @@ let skillCatalog: @Sendable (String) -> SkillCatalog = { cwd in
     )
 }
 
+// Custom system prompt discovery: project + user prompt files, resolved per
+// session by the /prompt command.
+let promptCatalog: @Sendable (String) -> PromptCatalog = { cwd in
+    PromptCatalog.discover(cwd: cwd)
+}
+
 let toolRegistry = ToolRegistry([
     WebTools(), clientTools, SkillTools(catalog: skillCatalog), PlanTools(store: sessionStore),
 ])
@@ -120,6 +126,7 @@ let agent = Agent(
     systemPromptTemplates: loadSystemPromptTemplates(),
     platformInstructions: loadPlatformInstructions(),
     skillCatalog: skillCatalog,
+    promptCatalog: promptCatalog,
     logger: logger,
     slotCount: config.slots,
     supportsVision: modelInfo.supportsVision

@@ -21,6 +21,7 @@ public struct Agent: Sendable {
     private let systemPromptTemplates: [ClientKind: String]
     private let platformInstructions: String
     private let skillCatalog: @Sendable (String) -> SkillCatalog
+    private let promptCatalog: @Sendable (String) -> PromptCatalog
     private let logger: Loggable
     private let slotCount: Int
     private let networkMonitor: NetworkMonitor
@@ -37,6 +38,7 @@ public struct Agent: Sendable {
         systemPromptTemplates: [ClientKind: String],
         platformInstructions: String = "",
         skillCatalog: @escaping @Sendable (String) -> SkillCatalog = { _ in SkillCatalog(skills: []) },
+        promptCatalog: @escaping @Sendable (String) -> PromptCatalog = { _ in PromptCatalog(prompts: []) },
         logger: Loggable,
         slotCount: Int = 1,
         networkMonitor: NetworkMonitor = .shared,
@@ -49,6 +51,7 @@ public struct Agent: Sendable {
         self.systemPromptTemplates = systemPromptTemplates
         self.platformInstructions = platformInstructions
         self.skillCatalog = skillCatalog
+        self.promptCatalog = promptCatalog
         self.logger = logger
         self.slotCount = slotCount
         self.networkMonitor = networkMonitor
@@ -111,9 +114,41 @@ public struct Agent: Sendable {
             client != .xcode || $0.function.name != "update_plan"
         }
 
+        // /prompt [name|list|off]: list, select, or clear the session's
+        // custom system prompt, bypassing the LLM entirely.
+        if let argument = Self.promptCommandArgument(in: prompt) {
+            await runPromptCommand(
+                argument: argument,
+                sessionId: sessionId,
+                cwd: cwd,
+                client: client,
+                terminalToolsAvailable: tools.contains { $0.function.name == "run_command" },
+                onChunk: onChunk
+            )
+            return
+        }
+
         // Check connectivity before building the prompt so a session that
         // starts offline gets the warning in its system prompt.
         let online = await networkMonitor.isOnline
+
+        // Resolve the session's custom system prompt selection (/prompt).
+        // The file is read fresh every turn so edits apply without a
+        // restart; an unreadable selection falls back to the client default.
+        var customTemplate: String?
+        if let name = await sessionStore.customPrompt(for: sessionId) {
+            let selected = promptCatalog(cwd).prompt(named: name)
+            if let selected,
+               let contents = try? String(contentsOfFile: selected.path, encoding: .utf8),
+               !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                customTemplate = contents
+            } else {
+                logger.debug(
+                    "Custom prompt '\(name)' could not be read; using the client default template"
+                )
+            }
+        }
 
         var history = await sessionStore.getHistory(
             for: sessionId,
@@ -121,7 +156,8 @@ public struct Agent: Sendable {
                 cwd: cwd,
                 client: client,
                 terminalToolsAvailable: tools.contains { $0.function.name == "run_command" },
-                online: online
+                online: online,
+                customTemplate: customTemplate
             )
         )
 
@@ -644,6 +680,116 @@ public struct Agent: Sendable {
         )
     }
 
+    // MARK: - Custom System Prompts
+
+    /// Parses a `/prompt ...` command into its argument (empty for a bare
+    /// `/prompt`), or nil when the prompt is not a /prompt command. Only the
+    /// last line is considered, like /compact and /debug.
+    private static func promptCommandArgument(in prompt: String) -> String? {
+        guard let last = prompt.split(whereSeparator: \.isNewline).last else { return nil }
+        let trimmed = last.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed == "/prompt" || trimmed.hasPrefix("/prompt ") else { return nil }
+        return String(trimmed.dropFirst("/prompt".count))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Runs the /prompt command: lists the discovered prompts, selects one
+    /// for the session, or clears the selection. The session's stored system
+    /// message is swapped in place so the choice takes effect from the next
+    /// turn without discarding the conversation. No LLM call is made.
+    private func runPromptCommand(
+        argument: String,
+        sessionId: String,
+        cwd: String,
+        client: ClientKind,
+        terminalToolsAvailable: Bool,
+        onChunk: @escaping @Sendable (String) -> Void
+    ) async {
+        let catalog = promptCatalog(cwd)
+        let online = await networkMonitor.isOnline
+
+        func effectivePrompt(customTemplate: String?) -> String {
+            buildSystemPrompt(
+                cwd: cwd,
+                client: client,
+                terminalToolsAvailable: terminalToolsAvailable,
+                online: online,
+                customTemplate: customTemplate
+            )
+        }
+
+        if argument.isEmpty || argument.lowercased() == "list" {
+            if catalog.prompts.isEmpty {
+                onChunk(
+                    "ℹ️ /prompt: no custom prompts found. Add .md files to <project>/.terrapin/prompts or ~/.terrapin/prompts (names: lowercase letters, numbers, hyphens)."
+                )
+            } else {
+                var lines = ["ℹ️ /prompt: available prompts (select with /prompt <name>, clear with /prompt off):"]
+                for prompt in catalog.prompts {
+                    lines.append("- \(prompt.name) — \(prompt.path)")
+                }
+                onChunk(lines.joined(separator: "\n"))
+            }
+            return
+        }
+
+        if argument.lowercased() == "off" || argument.lowercased() == "none" {
+            guard await sessionStore.customPrompt(for: sessionId) != nil else {
+                onChunk("ℹ️ /prompt: this session already uses the client default prompt.")
+                return
+            }
+            await sessionStore.setCustomPrompt(nil, for: sessionId)
+            await replaceSystemMessage(
+                with: effectivePrompt(customTemplate: nil),
+                sessionId: sessionId
+            )
+            onChunk("✅ /prompt: switched back to the client default prompt.")
+            return
+        }
+
+        guard let selected = catalog.prompt(named: argument) else {
+            let names = catalog.prompts.map(\.name).joined(separator: ", ")
+            onChunk(
+                names.isEmpty
+                    ? "⚠️ /prompt: no custom prompts found. Add .md files to <project>/.terrapin/prompts or ~/.terrapin/prompts."
+                    : "⚠️ /prompt: no prompt named '\(argument)'. Available: \(names)."
+            )
+            return
+        }
+
+        guard
+            let contents = try? String(contentsOfFile: selected.path, encoding: .utf8),
+            !contents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            onChunk("⚠️ /prompt: could not read \(selected.path).")
+            return
+        }
+
+        await sessionStore.setCustomPrompt(selected.name, for: sessionId)
+        await replaceSystemMessage(
+            with: effectivePrompt(customTemplate: contents),
+            sessionId: sessionId
+        )
+        onChunk("✅ /prompt: using custom prompt '\(selected.name)' (\(selected.path)).")
+    }
+
+    /// Replaces the leading system message of the session's history (or
+    /// inserts one when the history has no system message), so a /prompt
+    /// selection takes effect without discarding the conversation. Sessions
+    /// with no stored history need no swap: the next turn's fallback prompt
+    /// is built from the new selection.
+    private func replaceSystemMessage(with contents: String, sessionId: String) async {
+        guard var history = await sessionStore.history(for: sessionId), !history.isEmpty else {
+            return
+        }
+        if history.first?.role == "system" {
+            history[0] = ChatMessage(role: "system", content: contents)
+        } else {
+            history.insert(ChatMessage(role: "system", content: contents), at: 0)
+        }
+        await sessionStore.saveHistory(history, for: sessionId)
+    }
+
     // MARK: - Debug Replay
 
     /// Recognises an absolute path in either POSIX/Unix or Windows form
@@ -721,7 +867,13 @@ public struct Agent: Sendable {
 
     // MARK: - Prompt Building
 
-    private func buildSystemPrompt(cwd: String, client: ClientKind, terminalToolsAvailable: Bool, online: Bool) -> String {
+    private func buildSystemPrompt(
+        cwd: String,
+        client: ClientKind,
+        terminalToolsAvailable: Bool,
+        online: Bool,
+        customTemplate: String? = nil
+    ) -> String {
         var customInstructionsBlock = ""
 
         if let agentInstructions = loadWorkspaceInstructions(from: cwd) {
@@ -770,10 +922,17 @@ public struct Agent: Sendable {
         // instructions on demand via the use_skill tool.
         let skillsBlock = skillCatalog(cwd).promptBlock()
 
-        let template =
-            systemPromptTemplates[client]
-            ?? systemPromptTemplates[.generic(name: "unknown")]
-            ?? ""
+        // A /prompt selection replaces the bundled client template; the
+        // custom file is still run through the same placeholder substitution.
+        let template: String
+        if let customTemplate {
+            template = customTemplate
+        } else {
+            template =
+                systemPromptTemplates[client]
+                ?? systemPromptTemplates[.generic(name: "unknown")]
+                ?? ""
+        }
 
         return template
             .replacingOccurrences(of: "{{CWD}}", with: cwd)

@@ -94,7 +94,7 @@ because Xcode needs a plan notification to show artifacts.
 
 ## Slash commands
 
-Two pseudo-commands are recognized as prompts, bypassing the model entirely.
+Three pseudo-commands are recognized as prompts, bypassing the model entirely.
 
 ### `/compact`
 
@@ -125,6 +125,25 @@ id and a fresh UUID before sending.
   "params": { "sessionId": "[SessionId]", "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "thinking..." } } }
 }
 ```
+
+### `/prompt [name|list|off]`
+
+Manages the session's custom system prompt. Custom prompts are plain `.md`
+files discovered from `<project>/.terrapin/prompts` and `~/.terrapin/prompts`
+(project wins on name conflicts); each file's contents replace the bundled
+client-specific template for the session, with the same `{{CWD}}`,
+`{{PLATFORM_INSTRUCTIONS}}`, `{{TERMINAL_TOOLS}}`, `{{NATIVE_TOOLS}}`,
+`{{NETWORK_STATUS}}`, `{{VISION_STATUS}}`, `{{SKILLS}}`, and
+`{{CUSTOM_INSTRUCTIONS}}` placeholders. Prompt names follow the skill-name
+rules (lowercase letters, numbers, and hyphens).
+
+- `/prompt` or `/prompt list` — lists the discovered prompts and their paths.
+- `/prompt <name>` — selects the prompt for the session; the stored system
+  message is swapped in place so it takes effect from the next turn, and the
+  file is re-read on every turn so edits apply without a restart.
+- `/prompt off` — clears the selection and restores the client default.
+
+The selection is persisted with the session and restored on `session/load`.
 
 ## Agent-requested client methods
 

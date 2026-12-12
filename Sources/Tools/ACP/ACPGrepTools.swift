@@ -26,7 +26,7 @@ extension ACPClientTools {
         let isRegex = args["isRegex"] as? Bool ?? true
         
             
-        let (matches, locations, commandString) = await runStandardGrep(
+        let (matches, locations, commandString, truncated) = await runStandardGrep(
             query: query,
             cwd: cwd,
             pathPattern: pathPattern,
@@ -34,7 +34,10 @@ extension ACPClientTools {
             isRegex: isRegex
         )
         
-        let resultText = matches.isEmpty ? "No matches found for '\(query)'." : matches.joined(separator: "\n")
+        var resultText = matches.isEmpty ? "No matches found for '\(query)'." : matches.joined(separator: "\n")
+        if truncated {
+            resultText += "\n\nResults truncated: output exceeded \(Self.grepOutputLimit) characters. Narrow the search with a more specific pattern or a pathPattern to restrict which files are searched."
+        }
         
         Self.sendToolCall(
             sessionId: sessionId,
@@ -69,13 +72,23 @@ extension ACPClientTools {
         return resultText
     }
 
+    /// A single matched line is capped so one gigantic line (minified
+    /// bundles, embedded blobs, etc.) cannot blow up the tool result on its
+    /// own.
+    private static let grepMaxLineLength = 1_000
+
+    /// Total output budget for one grep call. When exceeded, the search
+    /// stops early and a truncation notice is appended so the model narrows
+    /// the query instead of flooding its context.
+    private static let grepOutputLimit = 50_000
+
     private func runStandardGrep(
         query: String,
         cwd: String,
         pathPattern: String?,
         caseSensitive: Bool,
         isRegex: Bool
-    ) async -> (matches: [String], locations: [[String: Any]], cmd: String) {
+    ) async -> (matches: [String], locations: [[String: Any]], cmd: String, truncated: Bool) {
         // grep --include only matches file basenames, so a pattern with a
         // directory component (e.g. "Sources/*") can never match. Enumerate
         // the workspace instead and search the files whose relative path
@@ -89,7 +102,8 @@ extension ACPClientTools {
                 return (
                     ["No files match path pattern '\(pattern)'."],
                     [],
-                    "grep (no files match '\(pattern)')"
+                    "grep (no files match '\(pattern)')",
+                    false
                 )
             }
         } else if let pattern = pathPattern, !pattern.isEmpty {
@@ -112,7 +126,8 @@ extension ACPClientTools {
                 return (
                     ["Grep execution failed: invalid regex '\(query)'."],
                     [],
-                    "grep -E -e \(query)"
+                    "grep -E -e \(query)",
+                    false
                 )
             }
             regex = compiled
@@ -132,7 +147,9 @@ extension ACPClientTools {
         
         var matches: [String] = []
         var locations: [[String: Any]] = []
-        
+        var outputSize = 0
+        var truncated = false
+
         searchTargetsLoop: for file in searchTargets {
             // Skip files that are not valid UTF-8 or contain NUL bytes
             // (grep -I).
@@ -159,19 +176,31 @@ extension ACPClientTools {
                 guard matched else { continue }
                 
                 let lineNumber = index + 1
-                matches.append("\(file):\(lineNumber):\(line)")
+                let lineText = line.count > Self.grepMaxLineLength
+                    ? String(line.prefix(Self.grepMaxLineLength)) + "…[line truncated, \(line.count) characters]"
+                    : line
+                let matchLine = "\(file):\(lineNumber):\(lineText)"
+                matches.append(matchLine)
                 locations.append([
                     "path": file,
                     "line": lineNumber,
                     "column": 1
                 ])
-                
+                outputSize += matchLine.count + 1
+
                 // Report at most 100 matches, like the grep -r output cap.
                 if matches.count >= 100 { break searchTargetsLoop }
+                // Stop once the total output would exceed the budget; the
+                // caller appends a notice telling the model to narrow the
+                // search.
+                if outputSize > Self.grepOutputLimit {
+                    truncated = true
+                    break searchTargetsLoop
+                }
             }
         }
         
-        return (matches, locations, commandString)
+        return (matches, locations, commandString, truncated)
     }
     
     /// Enumerates the regular files under `directory` (skipping .git, .build

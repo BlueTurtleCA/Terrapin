@@ -94,7 +94,7 @@ extension ACPClientTools {
     static let grepTextFileDefinition = ToolDefinition(
         function: FunctionDefinition(
             name: "grep_file",
-            description: "Searches workspace files for an extended regex pattern (e.g. 'foo|bar', 'func\\s+\\w+'). The search is always confined to the session's workspace root: there is no parameter to search another directory. To search files outside the workspace, run a shell grep through the terminal tool instead.",
+            description: "Searches workspace files for an extended regex pattern (e.g. 'foo|bar', 'func\\s+\\w+'). The search is always confined to the session's workspace root: there is no parameter to search another directory. To search files outside the workspace, run a shell grep through the terminal tool instead. Output is capped: at most 100 matches, long lines truncated, and results larger than ~50KB are cut off with a notice — if that happens, narrow the pattern or pathPattern and search again.",
             parameters: [
                 "type": AnySendable("object"),
                 "properties": AnySendable([

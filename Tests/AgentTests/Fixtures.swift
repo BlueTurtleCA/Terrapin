@@ -356,6 +356,12 @@ func makeAgentHarness(
         systemPromptTemplates: templates,
         platformInstructions: platformInstructions,
         skillCatalog: { _ in SkillCatalog(skills: skills) },
+        promptCatalog: { cwd in
+            PromptCatalog.discover(
+                cwd: cwd,
+                userDirectory: temp.url.appendingPathComponent("no-user-prompts")
+            )
+        },
         logger: NoOpLogger(),
         slotCount: slotCount,
         networkMonitor: NetworkMonitor(),

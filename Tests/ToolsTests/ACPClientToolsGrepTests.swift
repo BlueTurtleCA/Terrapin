@@ -113,6 +113,39 @@ struct ACPClientToolsGrepTests {
         #expect(result.contains("No files match path pattern 'Nope/*'"))
     }
 
+    @Test func oversizedMatchLineIsTruncated() async {
+        let workspace = makeWorkspace()
+        let longLine = String(repeating: "a", count: 5_000)
+        workspace.temp.write("minified.js", "var x = canimport\(longLine)\n")
+        let result = await grep(
+            workspace.tools, workspace.cwd,
+            #"{"query": "canimport", "caseSensitive": true, "isRegex": true}"#
+        )
+        #expect(result.contains("minified.js:1:var x = canimport"))
+        #expect(result.contains("line truncated, 5017 characters"))
+        #expect(!result.contains(longLine))
+        #expect(result.count < 2_000)
+    }
+
+    @Test func totalOutputCapTruncatesWithNotice() async {
+        let workspace = makeWorkspace()
+        // 200 matching lines, each ~500 characters: over the 50KB budget but
+        // under the 100-match cap, so the output limit must kick in.
+        let filler = String(repeating: "x", count: 500)
+        let lines = (0..<200).map { "canimport\($0) \(filler)" }.joined(separator: "\n")
+        workspace.temp.write("big.txt", lines + "\n")
+        let result = await grep(
+            workspace.tools, workspace.cwd,
+            #"{"query": "canimport\\d+", "caseSensitive": true, "isRegex": true}"#
+        )
+        #expect(result.contains("Results truncated: output exceeded"))
+        #expect(result.contains("Narrow the search"))
+        let matchLines = result.components(separatedBy: "\n").filter { $0.contains("big.txt:") }
+        #expect(!matchLines.isEmpty)
+        #expect(matchLines.count < 200)
+        #expect(result.count < 60_000)
+    }
+
     @Test func invalidRegexReportsFailure() async {
         let workspace = makeWorkspace()
         let result = await grep(

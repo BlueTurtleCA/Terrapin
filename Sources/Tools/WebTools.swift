@@ -22,7 +22,7 @@ public struct WebTools: ToolProvider {
         ToolDefinition(
             function: FunctionDefinition(
                 name: "web_fetch",
-                description: "Fetches and converts the text content of any HTTP/HTTPS URL into readable plain text. Content larger than ~30KB is saved to .terrapin/web/ in the workspace and a preview is returned; use grep_file or read_file on the saved path to inspect the full content.",
+                description: "Fetches and converts the text content of any HTTP/HTTPS URL into readable plain text. Content larger than ~50KB is saved to .terrapin/web/ in the workspace and a preview is returned; use grep_file or read_file on the saved path to inspect the full content.",
                 parameters: [
                     "type": AnySendable("object"),
                     "properties": AnySendable([
@@ -111,7 +111,7 @@ public struct WebTools: ToolProvider {
 
     /// Maximum characters returned inline. Larger fetches are saved to the
     /// workspace so the model can grep/read them instead of flooding context.
-    private static let inlineLimit = 30_000
+    private static let inlineLimit = 50_000
     private static let previewLimit = 2_000
 
     public static func execute(name: String, argsJSON: String, cwd: String) async -> String {
