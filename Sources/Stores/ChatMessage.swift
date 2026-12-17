@@ -177,6 +177,29 @@ public struct ToolCall: Codable, Sendable {
         self.id = id
         self.function = function
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, id, function
+    }
+
+    /// Encodes with the spec-required `"type": "function"` member. Servers
+    /// that follow the schema strictly (e.g. llama.cpp's llama-server) reject
+    /// tool_calls entries that omit it with "Missing tool call type".
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode("function", forKey: .type)
+        try container.encode(id, forKey: .id)
+        try container.encode(function, forKey: .function)
+    }
+
+    /// Decodes leniently: the `type` member is ignored (Terrapin only ever
+    /// represents function calls), so session files and server responses
+    /// written without it still decode.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        function = try container.decode(FunctionCall.self, forKey: .function)
+    }
 }
 
 public struct FunctionCall: Codable, Sendable {

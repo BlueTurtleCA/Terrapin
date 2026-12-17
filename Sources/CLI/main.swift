@@ -44,8 +44,13 @@ let modelInfo = await ContextManager.resolveModelInfo(
 // lists at /v1/models, with the configured model always offered (servers
 // that don't expose the catalog fall back to just the configured model).
 var modelCatalog = await ContextManager.availableModels(config.serverURL.absoluteString)
-if !modelCatalog.contains(config.model) {
-    modelCatalog.insert(config.model, at: 0)
+
+// With no --model / AI_MODEL, default to the first model the server lists;
+// only fall back to the literal "default" alias when it lists nothing.
+let defaultModel = config.model ?? modelCatalog.first ?? "default"
+
+if !modelCatalog.contains(defaultModel) {
+    modelCatalog.insert(defaultModel, at: 0)
 }
 
 // The reasoning levels for the ACP `thought_level` config option: an
@@ -115,7 +120,7 @@ if config.debugLog {
 let agent = Agent(
     llmClient: OpenAICompatibleClient(
         endpoint: config.chatCompletionsURL,
-        model: config.model,
+        model: defaultModel,
         debugLog: config.debugLog,
         logger: logger
     ),
@@ -141,7 +146,7 @@ let server = ACPServer(
     defaultClient: config.defaultClient,
     debugLog: config.debugLog,
     availableModels: modelCatalog,
-    defaultModel: config.model,
+    defaultModel: defaultModel,
     reasoningLevels: reasoningLevels,
     logger: logger
 )

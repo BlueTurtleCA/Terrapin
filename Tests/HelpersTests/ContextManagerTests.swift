@@ -698,6 +698,22 @@ struct ResolveContextWindowTests {
         #expect(result == 100000)
     }
 
+    @Test func contextLengthBeatsMaxContextLength() async {
+        let response = modelsResponse([
+            [
+                "id": "model",
+                "context_length": 145000,
+                "max_context_length": 1048576,
+                "native_context_length": 1048576,
+            ],
+        ])
+        let result = await ContextManager.resolveContextWindow(
+            endpoint,
+            fetch: fetchStub(apiV1: response, v1: nil)
+        )
+        #expect(result == 145000)
+    }
+
     @Test func topLevelModelInfo() async {
         let response = modelsResponse([
             ["id": "model", "model_info": ["context_length": 20000]],

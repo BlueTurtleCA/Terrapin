@@ -41,7 +41,8 @@ public struct MCPToolPolicy: Sendable {
     /// vision; a server that does not report vision keeps them.
     public let visionRequired: Set<String>
     /// Presentation overrides per tool name; tools without an entry fall
-    /// back to `("execute", <name>)`.
+    /// back to the server-advertised `title` when `tools/list` carries one,
+    /// and to `("execute", <name>)` otherwise.
     public let categories: [String: MCPToolCategory]
 
     public init(
@@ -65,9 +66,14 @@ public struct MCPToolPolicy: Sendable {
         return allowlist.contains(name)
     }
 
-    /// The (kind, title) a call of `name` is presented under.
-    public func category(for name: String) -> MCPToolCategory {
-        categories[name] ?? MCPToolCategory(kind: "execute", title: name)
+    /// The (kind, title) a call of `name` is presented under. A policy
+    /// override wins; otherwise the server-advertised `title` from
+    /// `tools/list` is used when present; otherwise the tool name.
+    public func category(for name: String, advertisedTitle: String? = nil) -> MCPToolCategory {
+        if let category = categories[name] {
+            return category
+        }
+        return MCPToolCategory(kind: "execute", title: advertisedTitle ?? name)
     }
 }
 

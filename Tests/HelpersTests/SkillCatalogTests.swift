@@ -247,6 +247,58 @@ struct DiscoverTests {
         #expect(catalog.skills[0].description == "Project version.")
     }
 
+    @Test func findsStandardAgentDirectorySkills() throws {
+        let project = TempDir()
+        let user = TempDir()
+        try writeSkill(
+            in: skillRoot(project, ".agents/skills"),
+            name: "agents-dir-skill",
+            description: "Installed by an agent CLI."
+        )
+        try writeSkill(
+            in: skillRoot(project, ".agent/skills"),
+            name: "agent-dir-skill",
+            description: "Singular directory variant."
+        )
+        try writeSkill(
+            in: skillRoot(user, ".agents/skills"),
+            name: "user-agents-skill",
+            description: "User-level standard directory."
+        )
+
+        let catalog = SkillCatalog.discover(cwd: project.url.path, userDirectory: user.url)
+        #expect(catalog.skills.map(\.name) == ["agents-dir-skill", "agent-dir-skill", "user-agents-skill"])
+    }
+
+    @Test func terrapinRootsShadowStandardAgentDirectories() throws {
+        let project = TempDir()
+        let user = TempDir()
+        try writeSkill(in: skillRoot(project, ".terrapin/skills"), name: "shared", description: "Terrapin project.")
+        try writeSkill(in: skillRoot(project, ".agents/skills"), name: "shared", description: "Standard project.")
+        try writeSkill(in: skillRoot(user, "skills"), name: "shared", description: "Terrapin user.")
+        try writeSkill(in: skillRoot(user, ".agents/skills"), name: "shared", description: "Standard user.")
+
+        let catalog = SkillCatalog.discover(cwd: project.url.path, userDirectory: user.url)
+        #expect(catalog.skills.count == 1)
+        #expect(catalog.skills[0].description == "Terrapin project.")
+    }
+
+    @Test func extraDirectoriesBeatStandardAgentDirectories() throws {
+        let project = TempDir()
+        let user = TempDir()
+        let extra = TempDir()
+        try writeSkill(in: extra.url, name: "shared", description: "Extra version.")
+        try writeSkill(in: skillRoot(project, ".agents/skills"), name: "shared", description: "Standard version.")
+
+        let catalog = SkillCatalog.discover(
+            cwd: project.url.path,
+            extraDirectories: [extra.url.path],
+            userDirectory: user.url
+        )
+        #expect(catalog.skills.count == 1)
+        #expect(catalog.skills[0].description == "Extra version.")
+    }
+
     @Test func extraDirectoriesBeatBundledSkills() throws {
         let project = TempDir()
         let user = TempDir()

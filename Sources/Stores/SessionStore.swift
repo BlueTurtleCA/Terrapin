@@ -15,6 +15,10 @@ public actor SessionStore {
     // the conversation when the machine goes offline or the connection is
     // restored.
     private var networkStates: [String: Bool] = [:]
+    // Last observed local calendar day per session. Lets a turn notice the
+    // day rolling over mid-session and inject the corrected date, since the
+    // system prompt's date is fixed when the session's history is created.
+    private var lastDates: [String: String] = [:]
     // The context window the agent believes the model has, recorded per
     // session so the persisted file shows what compaction was tuned to.
     private var contextWindows: [String: Int] = [:]
@@ -101,6 +105,19 @@ public actor SessionStore {
         persist(sessionId)
     }
     
+    // Last observed local calendar day for a session (nil when never
+    // observed, including sessions persisted before this existed).
+    public func lastDate(for sessionId: String) -> String? {
+        return lastDates[sessionId]
+    }
+
+    // Records the session's calendar day so the next turn can detect the day
+    // rolling over and notify the model.
+    public func setLastDate(_ day: String, for sessionId: String) {
+        lastDates[sessionId] = day
+        persist(sessionId)
+    }
+
     // The context window the agent believes the model has, so the persisted
     // session records the basis for its compaction threshold.
     public func contextWindow(for sessionId: String) -> Int? {
@@ -191,6 +208,9 @@ public actor SessionStore {
         if let state = record.networkState {
             networkStates[sessionId] = state
         }
+        if let day = record.lastDate {
+            lastDates[sessionId] = day
+        }
         if let window = record.contextWindow {
             contextWindows[sessionId] = window
         }
@@ -244,6 +264,7 @@ public actor SessionStore {
         workingDirs[sessionId] = nil
         histories[sessionId] = nil
         networkStates[sessionId] = nil
+        lastDates[sessionId] = nil
         contextWindows[sessionId] = nil
         lastUsageTokens[sessionId] = nil
         plans[sessionId] = nil
@@ -268,6 +289,7 @@ public actor SessionStore {
         var cwd: String?
         var history: [ChatMessage]
         var networkState: Bool?
+        var lastDate: String?
         var contextWindow: Int?
         var lastUsageTokens: Int?
         var plan: [PlanEntry]?
@@ -326,6 +348,7 @@ public actor SessionStore {
             cwd: workingDirs[sessionId],
             history: histories[sessionId] ?? [],
             networkState: networkStates[sessionId],
+            lastDate: lastDates[sessionId],
             contextWindow: contextWindows[sessionId],
             lastUsageTokens: lastUsageTokens[sessionId],
             plan: plans[sessionId],

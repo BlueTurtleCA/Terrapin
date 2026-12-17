@@ -1,4 +1,4 @@
-﻿//
+//
 // Terrapin
 // Copyright (C) 2026 Blue Turtle Corporation
 // Author: David Gill
@@ -107,6 +107,9 @@ public actor MCPHTTPClient: MCPClientHandle {
     /// The long-lived reader for the legacy SSE stream.
     private var ssePump: Task<Void, Never>?
     private var tools: [ToolDefinition] = []
+    /// Human-facing `title` per tool name, as advertised by the server's
+    /// `tools/list`; nil entries fall back to the tool name.
+    private var toolTitles: [String: String] = [:]
     private var nextRequestId = 1000
     private var started = false
     /// True once the server answered `initialize` with a result. Gates
@@ -245,6 +248,7 @@ public actor MCPHTTPClient: MCPClientHandle {
         }
 
         var definitions: [ToolDefinition] = []
+        var titles: [String: String] = [:]
         for toolDict in toolsArray {
             guard
                 let name = toolDict["name"] as? String,
@@ -264,9 +268,13 @@ public actor MCPHTTPClient: MCPClientHandle {
                     )
                 )
             )
+            if let title = toolDict["title"] as? String, !title.isEmpty {
+                titles[name] = title
+            }
         }
 
         self.tools = definitions
+        self.toolTitles = titles
         return definitions
     }
 
@@ -299,7 +307,7 @@ public actor MCPHTTPClient: MCPClientHandle {
         sendJSON: ([String: Any]) -> Void
     ) async -> ToolResult {
         let callId = "call_" + UUID().uuidString
-        let category = policy.category(for: name)
+        let category = policy.category(for: name, advertisedTitle: toolTitles[name])
         sendJSON([
             "jsonrpc": "2.0",
             "method": "session/update",

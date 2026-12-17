@@ -74,7 +74,7 @@ CLI arguments take precedence over environment variables.
 | Flag | Environment variable | Default | Description |
 | --- | --- | --- | --- |
 | `--server` | `AI_SERVER_URL` | `http://localhost:8080` | Base URL of the OpenAI-compatible server. The client posts to `<server>/v1/chat/completions`. |
-| `--model` | `AI_MODEL` | `default` | Model name sent in each chat-completion request. |
+| `--model` | `AI_MODEL` | first listed | Model name sent in each chat-completion request. When unset, Terrapin uses the first model the server lists at `/v1/models`, falling back to the `default` alias when the server lists none. |
 | `--context-window` | `AI_CONTEXT_WINDOW` | auto-detected | Override the context window size (in tokens). By default it is read from the server's `/v1/models` endpoint, falling back to 16384. |
 | `--slots` | `AI_SLOTS` | `1` | Number of server-side context slots (llama.cpp `-np` / `n_parallel`). Sessions are pinned to a slot so the KV cache is reused across turns. |
 | `--debug-log` | `AI_DEBUG_LOG` | `false` | Write each LLM request body and MCP tool call to `~/.terrapin/logs/` for prefix-stability debugging. |
@@ -121,6 +121,8 @@ Skills are discovered from these locations (highest precedence first; the first 
 | `~/.terrapin/skills/<name>/` | User — personal, applies to all projects |
 | `--skills-dir` / `AI_SKILLS_DIR` | Extra directories |
 | Bundled `Resources/skills/<name>.md` | Shipped with the binary |
+| `<workspace>/.agents/skills/<name>/` and `<workspace>/.agent/skills/<name>/` | Project — standard agent-skills directories (e.g. skills installed by `android skills add --project=.`) |
+| `~/.agents/skills/<name>/` | User — standard agent-skills directory |
 
 Only each skill's name and description go into the system prompt; when a request matches, the model calls `use_skill` to load the full instructions. A skill may reference sibling files (scripts, templates, docs), which the model can open with `read_file`. New skills are picked up when a new session starts.
 

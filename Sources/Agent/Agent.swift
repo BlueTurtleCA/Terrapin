@@ -148,6 +148,23 @@ public struct Agent: Sendable {
             await sessionStore.setNetworkState(online, for: sessionId)
         }
 
+        // Notify the model when the day has rolled over since the last turn:
+        // the date in the system prompt was captured when the session's
+        // history was created, so a session running past midnight would
+        // otherwise keep answering date-relative questions from yesterday.
+        // The first turn (no stored day) seeds silently — the system prompt
+        // already carries today's date.
+        // The first turn for a session (no recorded day) seeds silently: the
+        // system prompt it just got already carries today's date.
+        let today = DateNote.dayKey()
+        let previousDay = await sessionStore.lastDate(for: sessionId)
+        if let note = DateNote.rolloverNote(previousDay: previousDay) {
+            history.append(ChatMessage(role: "user", content: note))
+        }
+        if previousDay != today {
+            await sessionStore.setLastDate(today, for: sessionId)
+        }
+
         // Record what we believe the context window to be so the persisted
         // session shows the basis for the compaction threshold.
         if await sessionStore.contextWindow(for: sessionId) != contextWindow {
@@ -776,6 +793,12 @@ public struct Agent: Sendable {
         // instructions on demand via the use_skill tool.
         let skillsBlock = skillCatalog(cwd).promptBlock()
 
+        // The date is captured when a session's history is created and then
+        // replayed verbatim from storage, so a session running past midnight
+        // would otherwise answer date-relative questions from yesterday; the
+        // prompt loop appends a correction note when the day rolls over.
+        let date = DateNote.describe()
+
         // --prompt-file replaces the bundled client template; the custom
         // file is still run through the same placeholder substitution.
         let template: String
@@ -790,6 +813,7 @@ public struct Agent: Sendable {
 
         return template
             .replacingOccurrences(of: "{{CWD}}", with: cwd)
+            .replacingOccurrences(of: "{{DATE}}", with: date)
             .replacingOccurrences(of: "{{PLATFORM_INSTRUCTIONS}}", with: platformInstructions)
             .replacingOccurrences(of: "{{TERMINAL_TOOLS}}", with: terminalToolsBlock)
             .replacingOccurrences(of: "{{NATIVE_TOOLS}}", with: nativeToolsBlock)

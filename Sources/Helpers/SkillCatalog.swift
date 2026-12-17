@@ -67,6 +67,10 @@ public struct SkillCatalog: Sendable {
     /// 2. User:     `~/.terrapin/skills`
     /// 3. Extra:    `extraDirectories` (`--skills-dir` / `AI_SKILLS_DIR`)
     /// 4. Bundled:  `bundledSkillFiles` (skill files shipped with the binary)
+    /// 5. Standard: `.agents/skills` / `.agent/skills` in the project
+    ///    directory and `~/.agents/skills`, lowest precedence — the
+    ///    cross-tool convention used by the Android CLI and other agent
+    ///    toolchains.
     public static func discover(
         cwd: String,
         extraDirectories: [String] = [],
@@ -100,6 +104,11 @@ public struct SkillCatalog: Sendable {
                 add(skill)
             }
         }
+        for root in standardAgentRoots(cwd: cwd, userDirectory: userDirectory) {
+            for skill in scanDirectory(root, logger: logger) {
+                add(skill)
+            }
+        }
 
         return SkillCatalog(skills: order.prefix(Self.maxSkills).compactMap { byName[$0] })
     }
@@ -122,6 +131,21 @@ public struct SkillCatalog: Sendable {
     }
 
     // MARK: - Discovery
+
+    /// The standard cross-tool agent skill directories, scanned after all
+    /// Terrapin-specific and bundled sources so they only fill gaps:
+    /// `.agents/skills` and `.agent/skills` in the project directory and
+    /// `.agents/skills` in the user directory — where toolchains such as
+    /// the Android CLI install skills.
+    static func standardAgentRoots(cwd: String, userDirectory: URL) -> [String] {
+        var roots: [String] = []
+        if !cwd.isEmpty {
+            roots.append((cwd as NSString).appendingPathComponent(".agents/skills"))
+            roots.append((cwd as NSString).appendingPathComponent(".agent/skills"))
+        }
+        roots.append(userDirectory.appendingPathComponent(".agents/skills").path)
+        return roots
+    }
 
     /// Scans one skill root: each immediate subdirectory that contains a
     /// `SKILL.md` (matched case-insensitively) is a skill.

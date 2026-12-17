@@ -91,6 +91,31 @@ struct MCPToolPolicyTests {
         )
     }
 
+    @Test("the advertised title is used when the policy has no override")
+    func advertisedTitleFallback() {
+        #expect(
+            MCPToolPolicy().category(
+                for: "multiple_choice",
+                advertisedTitle: "Ask the user to pick an option"
+            ) == MCPToolCategory(kind: "execute", title: "Ask the user to pick an option")
+        )
+        #expect(
+            MCPToolPolicy().category(for: "multiple_choice", advertisedTitle: "")
+                == MCPToolCategory(kind: "execute", title: "")
+        )
+    }
+
+    @Test("policy categories win over the advertised title")
+    func advertisedTitleLosesToOverrides() {
+        let policy = MCPToolPolicy(
+            categories: ["echo": .init(kind: "other", title: "Echoing")]
+        )
+        #expect(
+            policy.category(for: "echo", advertisedTitle: "Server title")
+                == MCPToolCategory(kind: "other", title: "Echoing")
+        )
+    }
+
     @Test("categories override the default presentation")
     func categoryOverrides() {
         let policy = MCPToolPolicy(
@@ -250,6 +275,55 @@ struct MCPToolPolicyTests {
         #expect(recorder.calls.first?.title == "Building the project")
         #expect(recorder.statuses == ["completed"])
         #expect(await client.callTool(name: "XcodeRead", argsJSON: "{}") == "ok")
+
+        await client.stop()
+    }
+
+    /// A fake stdio MCP server advertising one tool with a human-facing
+    /// `title` in its tools/list entry.
+    private static let titledServerScript = """
+    while IFS= read -r line; do
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '%s\\n' '{"jsonrpc":"2.0","id":1001,"result":{"protocolVersion":"2025-03-26"}}'
+          ;;
+        *'"method":"tools/list"'*)
+          printf '%s\\n' '{"jsonrpc":"2.0","id":1002,"result":{"tools":[{"name":"multiple_choice","title":"Ask the user to pick an option","description":"asks","inputSchema":{"type":"object","properties":{}}}]}}'
+          ;;
+        *'"method":"tools/call"'*)
+          id=$(printf '%s' "$line" | sed -n 's/.*"id": *\\([0-9][0-9]*\\).*/\\1/p')
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ok"}]}}\\n' "$id"
+          ;;
+      esac
+    done
+    """
+
+    @Test("the server-advertised title is presented when the policy has no override")
+    func advertisedTitlePresented() async throws {
+        guard requiresShell() else { return }
+        let client = MCPStdioClient(
+            descriptor: MCPServerDescriptor(
+                name: "titled",
+                command: "/bin/sh",
+                args: ["-c", Self.titledServerScript]
+            ),
+            logger: NoOpLogger()
+        )
+        try await client.start()
+        _ = await client.fetchTools()
+
+        let recorder = CallRecorder()
+        _ = await client.execute(
+            name: "multiple_choice",
+            argsJSON: "{}",
+            cwd: "/tmp",
+            sessionId: "s",
+            sendJSON: recorder.record
+        )
+        #expect(recorder.calls.count == 1)
+        #expect(recorder.calls.first?.kind == "execute")
+        #expect(recorder.calls.first?.title == "Ask the user to pick an option")
+        #expect(recorder.statuses == ["completed"])
 
         await client.stop()
     }

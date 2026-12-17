@@ -12,7 +12,9 @@ import Stores
 /// and environment variables.
 struct Config: Sendable {
     let serverURL: URL
-    let model: String
+    /// The model from `--model` / `AI_MODEL`, or nil when unset: the caller
+    /// resolves it against the server's `/v1/models` catalog.
+    let model: String?
     let contextWindowOverride: Int?
     /// Number of server-side context slots (llama.cpp `-np` / `n_parallel`).
     /// Sessions are pinned to a slot so the KV cache is reused across turns.
@@ -48,10 +50,7 @@ struct Config: Sendable {
             argValue("--server", in: args)
             ?? env["AI_SERVER_URL"]
             ?? "http://localhost:8080"
-        let model =
-            argValue("--model", in: args)
-            ?? env["AI_MODEL"]
-            ?? "default"
+        let model = argValue("--model", in: args) ?? env["AI_MODEL"]
         let contextWindowOverride =
             (argValue("--context-window", in: args)
                 ?? env["AI_CONTEXT_WINDOW"])

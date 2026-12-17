@@ -448,19 +448,14 @@ public struct ContextManager {
             }
         }
 
-        // 1. Check direct server property
-        if let maxCtx = model["max_context_length"] as? Int {
-            return maxCtx
-        }
-
-        // 2. Some servers expose model_info at the top level
+        // 1. Some servers expose model_info at the top level
         if let modelInfo = model["model_info"] as? [String: Any],
             let ctxLen = modelInfo["context_length"] as? Int
         {
             return ctxLen
         }
 
-        // 3. Check active instance config (v1 REST API)
+        // 2. Check active instance config (v1 REST API)
         if let instances = model["loaded_instances"] as? [[String: Any]],
             let config = instances.first?["config"] as? [String: Any],
             let ctxLen = config["context_length"] as? Int
@@ -468,8 +463,17 @@ public struct ContextManager {
             return ctxLen
         }
 
-        // 4. Check standard fallback property
-        return model["context_length"] as? Int
+        // 3. Check standard fallback property. This is the *loaded* context
+        // length, so it wins over "max_context_length": llama.cpp's props
+        // use it for the loaded window, but Unsloth Studio's /v1/models
+        // entry reports the model's native RoPE ceiling there instead
+        // (e.g. 1048576 for a 145k-configured Qwen GGUF).
+        if let ctxLen = model["context_length"] as? Int {
+            return ctxLen
+        }
+
+        // 4. Last resort: "max_context_length" (old llama.cpp props)
+        return model["max_context_length"] as? Int
     }
 
     /// Whether a model entry says the model can accept images. Most
